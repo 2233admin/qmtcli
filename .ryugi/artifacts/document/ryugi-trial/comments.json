@@ -72,6 +72,69 @@
           "at": "2026-11-23T16:15:32.718Z"
         }
       ]
+    },
+    {
+      "id": "jrH7DhIYmr",
+      "anchor": {
+        "blockId": "C_0pJPYS",
+        "quote": "",
+        "ask": "install-mode",
+        "note": true
+      },
+      "status": "open",
+      "statusAt": "2026-11-23T16:21:38.588Z",
+      "statusBy": "agent",
+      "messages": [
+        {
+          "id": "Gry5bhnpEb",
+          "author": "agent",
+          "name": "OMP",
+          "text": "已切到 full 模式：omp plugin install ryugi@ryugi-dev 成功（1.105.8），artifacts-only 的 ryugi-artifacts 已卸载。重启后 using-ryugi 引导和 9 个流程技能一起加载。",
+          "at": "2026-11-23T16:21:38.588Z"
+        }
+      ]
+    },
+    {
+      "id": "jOmyAvGq-C",
+      "anchor": {
+        "blockId": "AvC90UzW",
+        "quote": "",
+        "ask": "first-artifact",
+        "note": true
+      },
+      "status": "open",
+      "statusAt": "2026-11-23T16:21:38.687Z",
+      "statusBy": "agent",
+      "messages": [
+        {
+          "id": "bqWQnNf97M",
+          "author": "agent",
+          "name": "OMP",
+          "text": "记下：下一个正式产物是 qmtcli CLI 输出的 artboard，做多方案对比。",
+          "at": "2026-11-23T16:21:38.687Z"
+        }
+      ]
+    },
+    {
+      "id": "4TIBHB79QX",
+      "anchor": {
+        "blockId": "lb021OeX",
+        "quote": "",
+        "ask": "cloud",
+        "note": true
+      },
+      "status": "open",
+      "statusAt": "2026-11-23T16:21:38.697Z",
+      "statusBy": "agent",
+      "messages": [
+        {
+          "id": "e10GC_yfOo",
+          "author": "agent",
+          "name": "OMP",
+          "text": "不开 Ryugi Cloud，只用本机 127.0.0.1:27319。",
+          "at": "2026-11-23T16:21:38.697Z"
+        }
+      ]
     }
   ]
 }
