@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "threads": [
+    {
+      "id": "lTcApjd8Lb",
+      "anchor": {
+        "blockId": "C_0pJPYS",
+        "quote": "",
+        "ask": "install-mode",
+        "choice": "full",
+        "answer": null
+      },
+      "status": "open",
+      "statusAt": "2026-11-23T16:15:26.623Z",
+      "statusBy": "human",
+      "messages": [
+        {
+          "id": "UDTjeEUkk2",
+          "author": "human",
+          "name": "Curry",
+          "avatar": "/api/avatar/gravatar/30b9180fc62b08056f1a46b4a53064b99a57f2dd43c9f678b7b99af056de6c89",
+          "text": "full",
+          "at": "2026-11-23T16:15:26.623Z"
+        }
+      ]
+    },
+    {
+      "id": "UjbFzkoo7w",
+      "anchor": {
+        "blockId": "lb021OeX",
+        "quote": "",
+        "ask": "cloud",
+        "choice": "no",
+        "answer": null
+      },
+      "status": "open",
+      "statusAt": "2026-11-23T16:15:28.490Z",
+      "statusBy": "human",
+      "messages": [
+        {
+          "id": "j8fPrHM6F-",
+          "author": "human",
+          "name": "Curry",
+          "avatar": "/api/avatar/gravatar/30b9180fc62b08056f1a46b4a53064b99a57f2dd43c9f678b7b99af056de6c89",
+          "text": "no",
+          "at": "2026-11-23T16:15:28.490Z"
+        }
+      ]
+    },
+    {
+      "id": "pLKOSWdQNV",
+      "anchor": {
+        "blockId": "*",
+        "quote": "",
+        "submit": true,
+        "asks": [
+          "install-mode",
+          "first-artifact",
+          "cloud"
+        ]
+      },
+      "status": "open",
+      "statusAt": "2026-11-23T16:15:32.718Z",
+      "statusBy": "human",
+      "messages": [
+        {
+          "id": "IphCnz1rSu",
+          "author": "human",
+          "name": "Curry",
+          "avatar": "/api/avatar/gravatar/30b9180fc62b08056f1a46b4a53064b99a57f2dd43c9f678b7b99af056de6c89",
+          "text": "Submitted the answers",
+          "at": "2026-11-23T16:15:32.718Z"
+        }
+      ]
+    }
+  ]
+}
