@@ -1,0 +1,160 @@
+<doc>
+  <h1 id="6VPmFXY5">qmtcli architecture: current shape and the one seam that matters</h1>
+  <p id="RSCRRuem">This document describes what <code>qmtcli</code> actually is at <code>ce9337b</code> (2026-11-23), and the single place where the codebase&apos;s two halves meet: the XTQuant bridge. The purpose is to decide what to keep, what to merge and what to delete before the next change lands.</p>
+  <h2 id="1pz9W57n">1. What the repository contains</h2>
+  <p id="LnRlf4sS">Three deliverables share one repository. They have different languages, different build systems and, until recently, different owners.</p>
+  <table id="-wIFxYie">
+    <tr>
+      <th>
+        <p>Deliverable</p>
+      </th>
+      <th>
+        <p>Location</p>
+      </th>
+      <th>
+        <p>Role</p>
+      </th>
+      <th>
+        <p>State</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>Python CLI + gateway</p>
+      </td>
+      <td>
+        <p><code>src/qmtcli/</code></p>
+      </td>
+      <td>
+        <p>User-facing commands; wraps the XTQuant SDK for xtdata and xttrader</p>
+      </td>
+      <td>
+        <p>Shipped, 4 bug fixes in 6 months, <code>cli.py</code> is the hotspot</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Bridge HTTP service</p>
+      </td>
+      <td>
+        <p><code>bridge/</code></p>
+      </td>
+      <td>
+        <p>One XTQuant session shared by many consumers over localhost HTTP</p>
+      </td>
+      <td>
+        <p>Running in production; <code>daqmt_server.py</code> is the least healthy file in the repo (1.0/10)</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Rust workspace</p>
+      </td>
+      <td>
+        <p><code>rust/</code>, <code>experiments/native-quote-rs</code></p>
+      </td>
+      <td>
+        <p>Native quote path, no Python runtime</p>
+      </td>
+      <td>
+        <p>Experimental; <code>experiments/native-quote-rs</code> is a dead duplicate of <code>rust/qmtcli</code></p>
+      </td>
+    </tr>
+  </table>
+  <p id="ZypNF6GG">The bridge exists for a reason the code makes explicit: <code>xtdata.init_logger()</code> must be called once per process, <code>connect()</code> on <code>XtQuantTrader</code> resets the session, and the XTQuant native runtime is fork-hostile. A second adapter process is therefore forced to fail closed rather than open a second session.</p>
+  <h2 id="2idDqhnm">2. The bridge seam</h2>
+  <p id="teQZStSR">Everything crosses one boundary. There is exactly one implementation of the bridge protocol, and it is duplicated on both sides of the wire.</p>
+  <ul id="dtLfXACt">
+    <li><b>Server side:</b> <code>bridge/daqmt_server.py</code> exposes <code>daas-mcp</code> at <code>/mcp</code>. The tool surface is generated from the same descriptors as the CLI: <code>src/qmtcli/contract.py</code> is the single source of registry identity, argument shape, method and market scope.</li>
+    <li><b>Client side:</b> <code>src/qmtcli/gateway.py</code> consumes the same descriptors and builds the request from them.</li>
+    <li><b>The protocol itself:</b> the JSON-RPC request/response builders live in <code>bridge/daqmt_api.py</code> on the server and again in <code>src/qmtcli/gateway.py</code> on the client. Both sides hand-roll the envelope; neither imports the other.</li>
+  </ul>
+  <p id="REt8mHo8">That duplication is the real seam. <code>contract.py</code> prevents drift in the <i>tool list</i>, not in the <i>wire format</i>. A change to how a response is enveloped must be made in two files under two different owners, and the current code-health ranking says the server copy is the weak one.</p>
+  <h2 id="VNEfQiVB">3. Failure modes the code already names</h2>
+  <p id="-XgS1pEm">These are not hypothetical. Each one is recorded in the repository&apos;s own rule files, which means each one has already cost a debugging session.</p>
+  <table id="PwfT6egc">
+    <tr>
+      <th>
+        <p>Failure</p>
+      </th>
+      <th>
+        <p>Where it bites</p>
+      </th>
+      <th>
+        <p>Current mitigation</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>CLI hangs while the bridge is not listening</p>
+      </td>
+      <td>
+        <p>any <code>qmtcli</code> command</p>
+      </td>
+      <td>
+        <p>none at the transport layer; the user waits</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Upstream <code>dx_errcode != 0</code> still emits an empty dataframe</p>
+      </td>
+      <td>
+        <p><code>xtquant.py</code> call sites</p>
+      </td>
+      <td>
+        <p>a structural lint enumerating the ~18 <code>get_market_data*</code> calls; generic patterns fail-open by design</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>PIT timestamp collapses to a bare date</p>
+      </td>
+      <td>
+        <p>delivered frames</p>
+      </td>
+      <td>
+        <p>compare <code>minute-stamp</code>/<code>minute-mark</code>/<code>dataTime</code>; value-only checks cannot see it</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Null v2 delivery fields diverge from v1</p>
+      </td>
+      <td>
+        <p>bridge clients</p>
+      </td>
+      <td>
+        <p>documented contract; no test</p>
+      </td>
+    </tr>
+  </table>
+  <p id="l9H8C25-">The first row is the one that changes the architecture. A hanging CLI and a failing adapter are the same underlying problem: no component owns the lifecycle of the connection, so every consumer reimplements the wait.</p>
+  <h2 id="iYRQSaOW">4. Health as measured, not as assumed</h2>
+  <p id="5S4nFWc6">Repowise scores the repository at <b>5.5/10</b> average across 42 files. The distribution is bimodal, and that is the useful signal.</p>
+  <chart id="jbi1FbzI"><![CDATA[{"version":1,"type":"bar","title":"Code health by module","x":"module","series":[{"key":"score","label":"health (0-10)"}],"data":[{"module":"contract","score":9.1},{"module":"xtdata","score":8.2},{"module":"gateway","score":7.0},{"module":"cli","score":5.8},{"module":"bootstrap","score":5.5},{"module":"native_asset","score":5.5},{"module":"dxcheck","score":3.8},{"module":"dxchange","score":2.6},{"module":"daqmt_api","score":2.1},{"module":"daqmt_server","score":1.0}],"format":{"unit":"pts","decimals":1},"y":{"min":0,"max":10}}]]></chart>
+  <p id="4mLoeJe_">Everything the CLI and the adapter share sits in the top half: <code>contract.py</code> (9.1) and <code>xtdata</code> (8.2). Everything that owns a socket, a subprocess or a long-lived session sits at the bottom: <code>daqmt_server.py</code> at 1.0, <code>daqmt_api.py</code> at 2.1, <code>dxchange</code> at 2.6. The correlation is not with line count; it is with statefulness.</p>
+  <h2 id="nE2bvZjW">5. The proposal: make the bridge the only owner of the session</h2>
+  <p id="d1TZDK0H">One change, three consequences. Move the wire protocol into a single module that both sides import, and make the CLI&apos;s connection wait a property of that module rather than of <code>cli.py</code>.</p>
+  <mermaid id="2SjrHVdu">flowchart LR
+    CLI[qmtcli CLI] --&gt; PROTO[bridge protocol]
+    MCP[MCP / daas-mcp] --&gt; PROTO
+    PROTO --&gt; SERVER[daqmt_server]
+    SERVER --&gt; XT[(XTQuant runtime)]
+    PROTO -.-&gt;|fail closed| ERR[E_NOT_READY]
+    ERR --&gt; CLI
+    ERR --&gt; MCP</mermaid>
+  <ul id="Rh-xdIr0">
+    <li><code>bridge/daqmt_api.py</code> keeps the transport and the envelope; <code>src/qmtcli/gateway.py</code> imports it instead of re-deriving the envelope.</li>
+    <li><code>cli.py</code> stops owning retry/backoff. It calls the shared connect helper and surfaces <code>E_NOT_READY</code> as a single message.</li>
+    <li>The adapter stays a separate process. That constraint is physical, not stylistic: <code>connect()</code> resets the session and the native runtime is fork-hostile.</li>
+  </ul>
+  <p id="nqPCi4IY">Deliberately out of scope: merging the Rust binary into the Python package, and porting <code>bridge/</code> to Rust. The Rust tree still declares one dead duplicate (<code>experiments/native-quote-rs</code> beside <code>rust/qmtcli</code>); deleting that is worth a separate, small change.</p>
+  <h2 id="Dltw0h-5">6. What this does not settle</h2>
+  <p id="SJtivbec">Two questions need a decision before the proposal above is implemented, and one needs evidence.</p>
+  <p id="2w5kJNe0">Pick one: <ask id="protocol-owner" recommend="server"><option value="server">The bridge module stays under bridge/ and the Python package depends on it.</option><option value="shared">A new top-level package holds the protocol and both sides depend on it.</option></ask></p>
+  <p id="NcF4PsZG">Pick one: <ask id="first-cut" recommend="protocol"><option value="protocol">Extract the wire protocol first, then fix the CLI wait.</option><option value="wait">Fix the CLI hang first, then extract.</option></ask></p>
+  <p id="ZkC9_my5">Open: <ask id="rust-fate" placeholder="Keep, rewrite, or delete the Rust tree?" /></p>
+  <p id="Aab6MLo7">The order matters because the hang is the symptom users feel and the split protocol is the cause. Fixing the hang alone leaves the two envelopes free to diverge again.</p>
+</doc>
+

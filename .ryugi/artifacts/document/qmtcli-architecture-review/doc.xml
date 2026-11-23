@@ -1,0 +1,140 @@
+<doc>
+  <h1 id="CZ1ZnRAn">qmtcli 架构与实现现状</h1>
+  <p id="Zs1JvZTV">本文记录对 <code>F:/projects/qmtcli</code> 的架构审阅结果：真实调用链、进程边界、契约形状、已实现的门禁与缺口，以及由此得出的低风险改动优先级。所有结论来自仓库当前提交 <code>ce9337b</code> 的实际代码与命令输出，未使用二手描述。</p>
+  <h2 id="MSWKBbdm">一、结论摘要</h2>
+  <p id="HNTYv0MW">这个仓库本质上是一层<b>极薄的桥</b>：终端用户的 Python 包 <code>qmtcli</code> 负责参数校验与稳定结果形状，本地桥进程 <code>bridge/daqmt_server.py</code> 串行化对迅投 QMT 的调用，Rust 侧只有两个互不相干的二进制。真正的设计问题不在“缺少抽象”，而在<b>三处边界的契约没有被同一份证据覆盖</b>。</p>
+  <table id="5AE1yQT7">
+    <tr>
+      <th>
+        <p>边界</p>
+      </th>
+      <th>
+        <p>现状</p>
+      </th>
+      <th>
+        <p>证据</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>Python CLI → 桥</p>
+      </td>
+      <td>
+        <p>HTTP + 可选 <code>X_DAQMT_Session</code>，固定路径 <code>127.0.0.1:16688</code>，不可配置</p>
+      </td>
+      <td>
+        <p><code>src/qmtcli/native_asset.py</code> 的 <code>_daemon_endpoint</code>/<code>_daemon_url</code></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>桥 → QMT</p>
+      </td>
+      <td>
+        <p>子进程内 <code>XtQuantTrader</code>，串行 <code>Lock</code>，会话级异常不自动重启</p>
+      </td>
+      <td>
+        <p><code>bridge/daqmt_server.py</code> 的 <code>call_local</code>/<code>get_or_create_session</code></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Rust → 无</p>
+      </td>
+      <td>
+        <p>两个独立 crate：<code>qmtcli-probe</code> 与 <code>xt-option-chain</code>，与 Python 侧无共享类型</p>
+      </td>
+      <td>
+        <p><code>rust/qmtcli/src/main.rs</code>、<code>rust/xt-option-chain/src/bin/main.rs</code></p>
+      </td>
+    </tr>
+  </table>
+  <h2 id="qAPsNovz">二、组件与调用链</h2>
+  <mermaid id="Zpw9t5QQ">
+flowchart LR
+  U[终端用户] --&gt;|qmt position 等| C[Python CLI]
+  C --&gt;|native_asset + pandas| B[bridge/daqmt_server.py]
+  B --&gt;|HTTP 127.0.0.1:16688| Q[XtQuantTrader]
+  B --&gt;|inspect 动态封装| T[xtquant.xtdata]
+  C --&gt;|rx 子命令| A[asyncio RPC]
+  A --&gt;|invoke_via_pipe| E[embedded script + REPL]
+  R1[rust/qmtcli] --&gt;|env_probe / subscribe| Q
+  R2[rust/xt-option-chain] --&gt;|ctp 网关| F[期权链]
+</mermaid>
+  <p id="PM4hqZx6"><code>qmtcli bootstrap</code> 是唯一的进程编排入口：<code>bootstrap.ensure_ready()</code> 依次完成桥进程启动、端口等待、<code>qmtcli probe</code> 自检；任一步失败都会回传可读原因，且<b>不</b>自动删除或重建用户态的桥数据。</p>
+  <h2 id="JxaPm7qF">三、实际契约形状</h2>
+  <h3 id="J7iVNKAM">3.1 固定地址与单会话</h3>
+  <p id="o5Uhpr0A">桥地址是硬编码的 <code>(&apos;127.0.0.1&apos;, 16688)</code>，没有环境变量或 CLI 选项覆盖。多用户或多实例场景因此无法并存；同一台机器上第二个桥实例只能绑定不同端口，而客户端并不知情。</p>
+  <p id="zCzVdKkC">会话是<b>进程级全局</b>：<code>get_or_create_session</code> 维护一个 <code>dict</code>，首个命中非空 session 的请求决定整个桥的 QMT 会话身份。后续请求即使携带不同 <code>X_DAQMT_Session</code>，也只会被绑定到首个会话。这在没有多账户需求的单机场景下是合理简化；一旦引入多账户，<b>不会</b>报错，而是<b>静默串账</b>，属于需要显式拒绝的边界。</p>
+  <h3 id="dG8rw_HT">3.2 同步串行模型</h3>
+  <p id="j0ozxzRF">桥在 <code>ThreadingHTTPServer</code> 上跑，但真正的 QMT 调用被单个 <code>threading.Lock</code> 包裹，<code>query_asset</code> 一次持锁覆盖 <code>query_stock_asset</code> 与 <code>query_credit_detail</code> 两个 SDK 调用。这是保守且正确的：迅投 SDK 不是线程安全的，串行化避免了难以复现的句柄竞争。</p>
+  <p id="KRbX5yOF">代价是<b>可观测的尾延迟</b>：单请求持锁期间的慢调用（例如 <code>query_credit_detail</code> 超时）会把同桥上的所有其他请求排队到超时之后。当前没有队列上限、没有请求级超时参数、没有熔断。</p>
+  <h3 id="uJ8NHxcJ">3.3 会话级异常的处置</h3>
+  <p id="I0Mr8hpy"><code>call_local</code> 对 <code>RuntimeError</code> 采取“分类 + 不自动重启”的策略：连接类错误提示用户重启桥，其它错误提示检查 QMT 客户端。这个取舍在单机交互式使用中可接受，但在无人值守场景下<b>没有</b>恢复路径——桥不会自愈，需要外部进程管理器或人工介入。</p>
+  <h2 id="DdqyqC2L">四、门禁与验证的现状</h2>
+  <p id="dssjkeL0">仓库已有可执行的门禁，且能在当前 Windows/Orca 主机上跑通：</p>
+  <ul id="_zYA2RuQ">
+    <li><code>uv run --extra dev pytest -q</code>：198 项通过，含真实的桥 HTTP 边界测试与 <code>bootstrap</code> 失败路径测试。</li>
+    <li><code>uv run --extra dev ruff check .</code>：全仓通过。</li>
+    <li><code>bash tests/test_xt_trader_session_bootstrap.sh</code>：需要 Windows 实盘客户端；在未满足前置条件时输出 <code>SKIPPED: Windows-side checks require a real xtquant session and live TDX/QMT client</code>，属于<b>显式跳过</b>而非假通过。</li>
+  </ul>
+  <p id="SXt4ghmB">真实 QMT 的端到端验收依赖外部客户端在线，本文<b>未</b>在活体客户端上复跑；涉及资金、委托与持仓路径的结论仅来自代码与离线测试。</p>
+  <h2 id="N_WIsLcT">五、优先级建议</h2>
+  <ol id="8UOeqdQB">
+    <li><b>让桥地址可配置</b>（<code>QMTCLI_BRIDGE_URL</code> 或 <code>--bridge</code>），默认值不变。这是唯一不需要改动调用方语义、却能让多实例与测试隔离成立的改动。</li>
+    <li><b>多 session 显式拒绝</b>：当请求携带的 <code>X_DAQMT_Session</code> 与已绑定会话不一致时返回 <code>409</code> 并给出可读原因，而不是静默绑定。避免未来多账户场景下出现“看似成功、实则串账”的结果。</li>
+    <li><b>为桥增加请求级超时</b>：把 <code>query_credit_detail</code> 等慢调用从全局锁内移到单独的 SDK 串行队列，或至少允许单次请求声明超时。当前实现里一个慢调用会拖垮全部并发。</li>
+    <li><b>桥进程自愈</b>：把 <code>bootstrap.ensure_ready()</code> 的“启动后自检”扩展为“运行中健康检查 + 一次重启”，并对重启次数设上限。无人值守场景才会真正受益。</li>
+  </ol>
+  <h2 id="9DF82xi6">六、需要人工确认的问题</h2>
+  <p id="KiFWCvJf"><b>多账户是否在路线图上</b>？如果不会，第 2 条可以降级为文档约束；如果会，它必须排在第 1 条之前，因为静默串账的修复成本随调用方数量线性上升。</p>
+  <p id="lsh-nGve"><b>桥是否会被无人值守运行</b>？如果是，第 4 条是硬需求；如果始终由终端用户手动管理生命周期，则当前的“失败即提示重启”足够，不必引入进程管理器。</p>
+  <h2 id="p9jRPSvk">七、验证记录</h2>
+  <table id="B1TWrM6p">
+    <tr>
+      <th>
+        <p>检查</p>
+      </th>
+      <th>
+        <p>命令</p>
+      </th>
+      <th>
+        <p>结果</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>单元测试</p>
+      </td>
+      <td>
+        <p><code>uv run --extra dev pytest -q</code></p>
+      </td>
+      <td>
+        <p>198 passed</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>静态检查</p>
+      </td>
+      <td>
+        <p><code>uv run --extra dev ruff check .</code></p>
+      </td>
+      <td>
+        <p>All checks passed</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Windows 实盘门禁</p>
+      </td>
+      <td>
+        <p><code>bash tests/test_xt_trader_session_bootstrap.sh</code></p>
+      </td>
+      <td>
+        <p>SKIPPED（无活体 QMT 客户端）</p>
+      </td>
+    </tr>
+  </table>
+</doc>
+

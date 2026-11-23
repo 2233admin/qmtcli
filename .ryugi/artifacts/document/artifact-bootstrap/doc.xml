@@ -1,0 +1,10 @@
+<doc>
+  <h1 id="rC9cPsO9">Ryugi Artifacts Bootstrap</h1>
+  <p id="GUd952Zv">This is a minimal bootstrap document used to verify the Ryugi Artifacts launcher, server, and skill plumbing.</p>
+  <p id="qY4l6C3e">Start command: <code>node app/ryugi.cjs start --background --project-dir /path/to/project --artifact document/artifact-bootstrap</code></p>
+  <p id="pwzX3mc3">Check command: <code>node app/ryugi.cjs check --project-dir F:\projects\qmtcli --artifact document/artifact-bootstrap</code></p>
+  <p id="kJpJfCPi">Result: Server running, CLI/server version 1.105.8, artifact created, content written, check CLEAN.</p>
+  <p id="TOUrUY6D">Open: <a href="http://localhost:27319/document/0hvVVVVIAkZdhcYX8mP6z">http://localhost:27319/document/0hvVVVVIAkZdhcYX8mP6z</a></p>
+  <p id="t4BY-_g-">Local-only cloud link is <code>local_only</code>.</p>
+</doc>
+
