@@ -60,6 +60,38 @@ EOF 关闭本进程拥有的连接，不关闭 QMT。
 python .\experiments\accept_big_qmt_public.py --exe .\dist\rust\qmtcli-rs.exe --path D:\DFZQxtqmt_client_real_win64 --receipt .\dist\rust\big-qmt-public-acceptance.json
 ```
 
+## 从 Python 读取大 QMT
+
+`qmtcli-rs` 的 Python 扩展是独立 wheel。它不替换 `qmtcli` Python 包，也不启动
+CLI 子进程。Windows x64 上使用普通 CPython 3.11 或以上版本。
+
+在仓库根目录构建并安装到当前 Python 环境：
+
+```powershell
+uvx --from maturin==1.12.6 maturin build --release --locked --manifest-path rust/qmt-python/Cargo.toml -i (uv python find 3.11) --out target/qmt-python-wheels
+uv pip install target/qmt-python-wheels/qmtcli_rs-0.3.0-cp311-abi3-win_amd64.whl
+```
+
+```python
+from qmtcli_rs import BigQmt
+
+qmt = BigQmt(r"D:\DFZQxtqmt_client_real_win64", timeout=5.0)
+info = qmt.instrument_detail("000001.SZ")
+bars = qmt.daily_bars(["000001.SZ"], count=2)
+tick = qmt.full_tick(["000001.SZ"])
+```
+
+三个方法返回 Python 字典，保留公式服务的 `meta` 与 `data`。行情是客户端缓存，
+不保证实时，日线未复权。方法首次读取时打开连接，同实例复用连接；失败的查询不重放，
+下一次读取重新连接。查询校验不通过时报 `ValueError`，文件和网络错误报 `OSError`
+或其子类，协议错误报 `RuntimeError`。调用需要大 QMT 的公式服务在运行。
+
+扩展没有资金账号、下单、撤单、策略回调或通用 SDK 入口。验证 wheel 不需要启动大 QMT：
+
+```powershell
+uv run --no-project --isolated --python 3.11 --with pytest --with ./target/qmt-python-wheels/qmtcli_rs-0.3.0-cp311-abi3-win_amd64.whl pytest -q rust/qmt-python/tests
+```
+
 ## 构建和启动
 
 Windows x64，在仓库根目录执行：

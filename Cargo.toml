@@ -1,5 +1,11 @@
 [workspace]
-members = ["rust/qmt-quote", "rust/qmt-trade", "rust/qmtcli", "experiments/native-quote-rs"]
+members = [
+    "rust/qmt-quote",
+    "rust/qmt-trade",
+    "rust/qmtcli",
+    "rust/qmt-python",
+    "experiments/native-quote-rs",
+]
 default-members = ["rust/qmt-quote", "rust/qmt-trade", "rust/qmtcli"]
 resolver = "3"
 

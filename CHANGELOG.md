@@ -7,6 +7,9 @@ begin.
 
 ## Unreleased
 
+- The separate `qmtcli-rs` Python wheel exposes `BigQmt` for read-only instrument
+  details, daily bars, and cached ticks. It does not expose account or trading operations.
+
 - `qmtcli calendar` and `qmt_calendar` answer bounded SH/SZ queries from the
   published 2026 exchange calendar without starting QMT. Weekend-only ranges
   also work offline. Other ranges still use the SDK and report its errors.
