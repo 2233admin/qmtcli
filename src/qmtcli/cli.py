@@ -182,13 +182,16 @@ AGENT_CAPABILITIES: dict[str, Any] = {
         {
             "name": "calendar",
             "rpc_command": "calendar",
-            "description": "Call xtdata.get_trading_calendar.",
+            "description": (
+                "Return SH/SZ trading dates. Bounded ranges in the published local calendar "
+                "work without QMT; other ranges use xtdata.get_trading_calendar."
+            ),
             "requires_account": False,
             "danger": "safe",
             "inputs": {
-                "market": "required, for example SH or SZ",
-                "start": "optional start_time",
-                "end": "optional end_time",
+                "market": "required, SH or SZ",
+                "start": "optional inclusive start date YYYYMMDD",
+                "end": "optional inclusive end date YYYYMMDD",
             },
         },
         {
@@ -1055,8 +1058,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     calendar = subparsers.add_parser(
         "calendar",
-        help="call xtdata.get_trading_calendar",
-        description="Return trading calendar days for a market via xtdata.get_trading_calendar.",
+        help="list SH/SZ trading dates",
+        description=(
+            "Return trading dates. Bounded ranges covered by the local exchange calendar "
+            "work without QMT; other ranges use xtdata.get_trading_calendar."
+        ),
     )
     calendar.add_argument("market", help="Market such as SH, SZ")
     calendar.add_argument("--start", default="", help="Start date YYYYMMDD; default: ''")
@@ -1728,6 +1734,9 @@ def _run_command(args: argparse.Namespace) -> int:
             )
             return 1
         return run_mcp_server(xtdc) if xtdc else run_mcp_server()
+    if args.command == "calendar":
+        _print_json(_dispatch_data_command("calendar", vars(args), xtdc=xtdc))
+        return 0
     if xtdc:
         QMTGateway.init_xtdc(*xtdc)
     if args.command == "capabilities":
@@ -1780,7 +1789,6 @@ def _run_command(args: argparse.Namespace) -> int:
         # part of DATA_COMMAND_NAMES, so it stays CLI-only and is never reachable over rpc/server.
         return _handle_watch_command(args)
     if args.command in {
-        "calendar",
         "sector-list",
         "sector-stocks",
         "sector",
@@ -1897,7 +1905,9 @@ def _handle_data_command(args: argparse.Namespace) -> Any:
     return _dispatch_data_command(args.command, vars(args))
 
 
-def _dispatch_data_command(command: str, params: dict[str, Any]) -> Any:
+def _dispatch_data_command(
+    command: str, params: dict[str, Any], *, xtdc: tuple[str, int] | None = None
+) -> Any:
     """Shared CLI/RPC data-command dispatch.
 
     ``params`` uses argparse dest names (market, symbol, symbols, fields, period, start, end,
@@ -1906,14 +1916,10 @@ def _dispatch_data_command(command: str, params: dict[str, Any]) -> Any:
     raw RPC/server request.
     """
     if command == "calendar":
-        market = params.get("market")
-        if not market:
-            raise ValueError("calendar requires market")
-        return QMTGateway.call_data(
-            "get_trading_calendar",
-            market,
-            start_time=params.get("start", ""),
-            end_time=params.get("end", ""),
+        from qmtcli.market_calendar import trading_days
+
+        return trading_days(
+            params.get("market", ""), params.get("start", ""), params.get("end", ""), xtdc=xtdc
         )
     if command == "sector-list":
         return QMTGateway.call_data("get_sector_list")
@@ -2346,6 +2352,8 @@ def _handle_rpc_data(
         raise ValueError("backend must be sdk or native")
     if backend == "native":
         return _native_dispatch(request, account_session)
+    if command == "calendar":
+        return _dispatch_data_command(command, request, xtdc=xtdc)
     if xtdc:
         QMTGateway.init_xtdc(*xtdc)
     if command == "account_snapshot":

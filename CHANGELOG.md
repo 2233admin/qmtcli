@@ -7,6 +7,10 @@ begin.
 
 ## Unreleased
 
+- `qmtcli calendar` and `qmt_calendar` answer bounded SH/SZ queries from the
+  published 2026 exchange calendar without starting QMT. Weekend-only ranges
+  also work offline. Other ranges still use the SDK and report its errors.
+
 - Per-market lot rule in the bridge guard: 100-share multiples on the main board and ChiNext,
   at least 200 shares in one-share steps on the STAR market, and at least 100 shares in one-share
   steps on the Beijing Stock Exchange. A missing contract detail now refuses the order instead of

@@ -91,22 +91,39 @@ def test_build_tool_specs_count_matches_capabilities_minus_exclusions():
     assert len(build_tool_specs()) == expected
 
 
-def test_call_tool_dispatches_qmt_calendar_through_call_data(monkeypatch):
-    calls = []
+@pytest.mark.parametrize("market", ["SH", "SZ"])
+@pytest.mark.parametrize(
+    ("start", "end", "days"),
+    [
+        ("20261001", "20261007", []),
+        ("20260930", "20261009", ["20260930", "20261008", "20261009"]),
+        ("20261010", "20261010", []),
+        ("20270102", "20270103", []),
+    ],
+)
+def test_calendar_answers_published_dates_without_qmt(monkeypatch, market, start, end, days):
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("QMT unavailable")
 
-    def fake_call_data(method, *args, **kwargs):
-        calls.append((method, args, kwargs))
-        return {"method": method}
+    monkeypatch.setattr(QMTGateway, "call_data", unavailable)
+    monkeypatch.setattr(QMTGateway, "init_xtdc", unavailable)
+    result = anyio.run(
+        call_tool, "qmt_calendar", {"market": market, "start": start, "end": end}, ("token", 58620)
+    )
+    assert json.loads(result[0].text) == {"ok": True, "data": days}
 
-    monkeypatch.setattr(QMTGateway, "call_data", fake_call_data)
 
-    result = anyio.run(call_tool, "qmt_calendar", {"market": "SH"})
+def test_calendar_does_not_treat_uncovered_dates_as_closed(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("QMT unavailable")
 
-    assert len(result) == 1
-    assert result[0].type == "text"
-    payload = json.loads(result[0].text)
-    assert payload["ok"] is True
-    assert calls == [("get_trading_calendar", ("SH",), {"start_time": "", "end_time": ""})]
+    monkeypatch.setattr(QMTGateway, "call_data", unavailable)
+    result = anyio.run(
+        call_tool,
+        "qmt_calendar",
+        {"market": "SH", "start": "20261231", "end": "20270104"},
+    )
+    assert json.loads(result[0].text)["ok"] is False
 
 
 def test_mcp_quote_output_normalizes_native_missing_price(monkeypatch):

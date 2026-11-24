@@ -2,7 +2,8 @@
 
 The TDX/TQ plugin on this host stops updating its calendar, so this reads the bridge instead.
 Rules match .git/pstack/scan-20261110.md except the 20-day high, which uses the bar high, and ST
-names, which the bridge does not expose.
+names, which the bridge does not expose; the 需人工核对 section repeats the caller's price/volume
+proxies (close < 5 or vr > 2.5) in place of names.
 
 The report also names its own data date from the tick timetag, so a stale feed is visible instead of
 silently repeating yesterday.
@@ -76,8 +77,14 @@ def percentile(values):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=None,
-                        help="directory to write scan-YYYYMMDD.md into")
+    parser.add_argument(
+        "--out", type=Path, default=None, help="directory to write scan-YYYYMMDD.md into"
+    )
+    parser.add_argument(
+        "--digest",
+        action="store_true",
+        help="print only the report items instead of the full tables",
+    )
     args = parser.parse_args()
 
     config = json.loads(CONNECTION.read_text(encoding="utf-8"))
@@ -85,11 +92,11 @@ def main() -> int:
         ticks = get(config, "/api/market/tick?symbols=SH,SZ")["ticks"]
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, ConnectionRefusedError):
-            # The QMT-side strategy serves the bridge only while it runs; outside
-            # a session it is intentionally down, which is not a scan failure.
-            print(f"skipped: bridge not listening at {config['endpoint']} "
-                  f"(QMT strategy not running)")
-            return 0
+            # A skipped run writes no report, so it must not count as success.
+            print(
+                f"skipped: bridge not listening at {config['endpoint']} (QMT strategy not running)"
+            )
+            return 2
         raise
     stamp = max((tick.get("timetag", "") for tick in ticks.values()), default="")
 
@@ -150,14 +157,10 @@ def main() -> int:
          f"拿到 {BARS} 根日线的 {len(found)} 只，通过 {len(passed)} 只。")
     emit()
 
-    if not passed:
-        emit("No symbol passed.")
-        report = "\n".join(lines) + "\n"
-        print(report, end="")
-        return 0
-
-    ranks = {name: percentile([v[name] for v in passed.values()])
-             for name in ("mom20", "mom5", "vr", "dh")}
+    ranks = {
+        name: percentile([v[name] for v in passed.values()])
+        for name in ("mom20", "mom5", "vr", "dh")
+    }
     for value in passed.values():
         value["score"] = 100 * (
             0.4 * ranks["mom20"][value["mom20"]]
@@ -166,31 +169,74 @@ def main() -> int:
             + 0.2 * ranks["dh"][value["dh"]]
         )
 
-    steady = {s: v for s, v in passed.items()
-              if 10 <= v["mom20"] <= 50 and v["mom5"] <= 20 and v["dh"] >= -3
-              and v["vr"] >= 1.3 and v["chg1"] < 7}
+    ranked = sorted(passed.items(), key=lambda row: -row[1]["score"])
+    top = ranked[:20]
+    steady_rows = [
+        (symbol, value)
+        for symbol, value in ranked
+        if 10 <= value["mom20"] <= 50
+        and value["mom5"] <= 20
+        and value["dh"] >= -3
+        and value["vr"] >= 1.3
+        and value["chg1"] < 7
+    ]
 
-    emit("## 全市场前 20")
-    emit()
-    emit("| 代码 | 收盘 | 当日 | 5日 | 20日 | 距20日高 | 量比 | 评分 |")
-    emit("|---|---|---|---|---|---|---|---|")
-    for symbol, value in sorted(passed.items(), key=lambda kv: -kv[1]["score"])[:20]:
-        emit(f"| {symbol} | {value['close']:.3f} | {value['chg1']:+.2f}% "
-             f"| {value['mom5']:+.2f}% | {value['mom20']:+.2f}% "
-             f"| {value['dh']:+.2f}% | {value['vr']:.2f} | {value['score']:.1f} |")
-    emit()
-    emit(f"## 稳健切分 {len(steady)} 只")
-    emit()
-    if steady:
-        emit("| 代码 | 收盘 | 当日 | 5日 | 20日 | 距20日高 | 量比 |")
-        emit("|---|---|---|---|---|---|---|")
-        for symbol, value in sorted(steady.items(), key=lambda kv: -kv[1]["score"]):
-            emit(f"| {symbol} | {value['close']:.3f} | {value['chg1']:+.2f}% "
-                 f"| {value['mom5']:+.2f}% | {value['mom20']:+.2f}% "
-                 f"| {value['dh']:+.2f}% | {value['vr']:.2f} |")
+    flagged_labels: dict[str, list[str]] = {}
+    for label, group in (("前20", top), ("稳健", steady_rows)):
+        for symbol, value in group:
+            if value["close"] < 5 or value["vr"] > 2.5:
+                flagged_labels.setdefault(symbol, []).append(label)
+    flagged_symbols = sorted(flagged_labels, key=lambda symbol: -passed[symbol]["vr"])
+
+    if not passed:
+        emit("No symbol passed.")
+    else:
+        emit("## 全市场前 20")
+        emit()
+        emit("| 代码 | 收盘 | 当日 | 5日 | 20日 | 距20日高 | 量比 | 评分 |")
+        emit("|---|---|---|---|---|---|---|---|")
+        for symbol, value in top:
+            emit(
+                f"| {symbol} | {value['close']:.3f} | {value['chg1']:+.2f}% "
+                f"| {value['mom5']:+.2f}% | {value['mom20']:+.2f}% "
+                f"| {value['dh']:+.2f}% | {value['vr']:.2f} | {value['score']:.1f} |"
+            )
+        emit()
+        emit(f"## 稳健切分 {len(steady_rows)} 只")
+        emit()
+        if steady_rows:
+            emit("| 代码 | 收盘 | 当日 | 5日 | 20日 | 距20日高 | 量比 |")
+            emit("|---|---|---|---|---|---|---|")
+            for symbol, value in steady_rows:
+                emit(
+                    f"| {symbol} | {value['close']:.3f} | {value['chg1']:+.2f}% "
+                    f"| {value['mom5']:+.2f}% | {value['mom20']:+.2f}% "
+                    f"| {value['dh']:+.2f}% | {value['vr']:.2f} |"
+                )
+        emit()
+        emit("## 需人工核对")
+        emit()
+        if not flagged_symbols:
+            emit("无。")
+        else:
+            emit("| 代码 | 收盘 | 量比 | 出现表 |")
+            emit("|---|---|---|---|")
+            for symbol in flagged_symbols:
+                value = passed[symbol]
+                labels = "、".join(flagged_labels[symbol])
+                emit(f"| {symbol} | {value['close']:.3f} | {value['vr']:.2f} | {labels} |")
 
     report = "\n".join(lines) + "\n"
-    print(report, end="")
+    if args.digest:
+        flag_text = ", ".join(
+            f"{symbol} {passed[symbol]['close']:.2f} 量比{passed[symbol]['vr']:.2f}"
+            for symbol in flagged_symbols
+        )
+        print(f"行情时点 {stamp}；通过 {len(passed)} 只")
+        print("稳健前五 " + (" ".join(symbol for symbol, _ in steady_rows[:5]) or "无"))
+        print("需人工核对 " + (flag_text or "无"))
+    else:
+        print(report, end="")
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
         target = args.out / f"scan-{stamp[:8]}.md"
