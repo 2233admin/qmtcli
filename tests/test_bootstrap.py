@@ -1,12 +1,9 @@
 import hashlib
 import json
-from pathlib import Path
+
+import pytest
 
 from qmtcli import bootstrap
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _sha_file(path) -> str:
@@ -17,7 +14,7 @@ def _layout(tmp_path, monkeypatch):
     source = tmp_path / "bridge" / "daqmt_server.py"
     source.parent.mkdir()
     source.write_text("# bridge", encoding="utf-8")
-    monkeypatch.setattr(bootstrap, "BRIDGE_SHA256", _sha("# bridge"))  # matches file content
+    monkeypatch.setattr(bootstrap, "_shipped_source", lambda: source)
     for name in bootstrap.PINNED_ASSETS[1:]:
         (source.parent / name).write_text("# " + name, encoding="utf-8")
     root = tmp_path / "qmt"
@@ -191,10 +188,62 @@ def test_retargeting_assets_leaves_the_secret_alone(tmp_path, monkeypatch):
     assert config["secret"] == "s3cr3t"
 
 
-def test_the_bridge_pin_matches_the_shipped_server():
-    """BRIDGE_SHA256 is a hand-kept copy of the file's digest; a stale one reports a good tree as broken."""
-    shipped = Path(__file__).resolve().parents[1] / "bridge" / "daqmt_server.py"
-    assert bootstrap._sha256(shipped) == bootstrap.BRIDGE_SHA256
+@pytest.mark.parametrize("changed", [None, "daqmt_server.py", "daqmt_api.py"])
+def test_apply_accepts_only_the_complete_shipped_bridge_bundle(tmp_path, monkeypatch, changed):
+    source, root = _layout(tmp_path, monkeypatch)
+    host = _host(tmp_path)
+    connection = host / "daqmt" / "connection.json"
+    original = connection.read_bytes()
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    for name in bootstrap.PINNED_ASSETS:
+        (candidate / name).write_bytes((source.parent / name).read_bytes())
+    if changed is not None:
+        (candidate / changed).write_text("# not the shipped asset", encoding="utf-8")
+
+    steps = _steps(
+        bootstrap.run(
+            qmt_root=str(root),
+            account="123",
+            port=19001,
+            host_dir=str(host),
+            bridge_src=str(candidate / "daqmt_server.py"),
+            apply=True,
+        )
+    )
+    strategy = root / "python" / bootstrap.STRATEGY_FILENAME
+    if changed is None:
+        assert steps["bridge_source"]["ok"] is True
+        assert steps["bridge_assets"]["ok"] is True
+        assert strategy.read_bytes() == source.read_bytes()
+        return
+
+    assert sorted(p.name for p in connection.parent.iterdir()) == ["connection.json"]
+    assert connection.read_bytes() == original
+    assert not list((root / "python").iterdir())
+    assert steps["bridge_source"]["ok"] is False
+    assert changed in steps["bridge_source"]["detail"]
+
+
+def test_bootstrap_uses_the_new_shipped_bytes_without_a_second_pin(tmp_path, monkeypatch):
+    source, root = _layout(tmp_path, monkeypatch)
+    source.write_text("# shipped revision two", encoding="utf-8")
+    strategy = root / "python" / bootstrap.STRATEGY_FILENAME
+    strategy.write_bytes(source.read_bytes())
+    _fake_bridge(monkeypatch, _sha_file(source))
+
+    steps = _steps(
+        bootstrap.run(
+            qmt_root=str(root),
+            account="123",
+            port=19001,
+            host_dir=str(_probe_host(tmp_path)),
+        )
+    )
+
+    assert steps["bridge_source"]["ok"] is True
+    assert steps["strategy_file"]["ok"] is True
+    assert steps["bridge_live"]["ok"] is True
 
 
 def _fake_bridge(monkeypatch, digest):
@@ -241,7 +290,7 @@ def _probe_host(tmp_path):
 def test_the_probe_reads_the_endpoint_and_secret_from_the_connection_file(tmp_path, monkeypatch):
     source, root = _layout(tmp_path, monkeypatch)
     host = _probe_host(tmp_path)
-    _fake_bridge(monkeypatch, bootstrap.BRIDGE_SHA256)
+    _fake_bridge(monkeypatch, _sha_file(source))
 
     result = bootstrap.run(
         qmt_root=str(root),

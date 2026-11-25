@@ -48,21 +48,15 @@ Use `uv run ...` unless the package is installed into the active global Python.
   market data, and the probe that tells a stopped bridge from a missing secret.
 - `scripts/check_mcp_tree.py` - fails when the MCP server serves a different checkout than this
   one, or one with a different command surface.
-- `scripts/check_bridge_copies.py` - the same check for the bridge: fails when the strategy file or
-  the deployed assets are not this checkout's bytes.
+- `scripts/check_bridge_copies.py` checks disk copies; `qmtcli doctor --accept` checks the running bridge.
 
 ## Tool Notes
 
 - A `read` result is immediately editable: copy its `[FILE#TAG]` into `edit`. Re-read only after an
   edit or an external change, never as a precondition for each edit.
-- After changing `bridge/`, run `python scripts/check_bridge_copies.py <qmt_root>`. `pytest` imports
-  this checkout and stays green while the client runs old bytes, so only this check shows that the
-  change reached the client.
-- `qmtcli bootstrap` calls `bridge_live` by comparing the digest the running bridge computed at
-  import with `bootstrap.BRIDGE_SHA256`. QMT execs a strategy without `__file__`, so the bridge
-  hashes `resource_dir/daqmt_server.py`, which bootstrap keeps byte-identical to the strategy file.
-- `qmtcli doctor --accept` is the read-only acceptance: health digest, asset, orders and four
-  dry-run probes. It never calls `passorder`; a stale strategy process fails the `bridge` row.
+- Use `qmtcli doctor --accept` for read-only runtime acceptance. It checks the cached startup
+  digest, asset, orders and four dry-run probes. Pytest and disk checks cannot prove the running
+  strategy has reloaded.
 - `bridge/` is excluded from `ruff format` (`[tool.ruff.format]` in `pyproject.toml`)
   because those files are sha256-pinned and deployed byte-identical elsewhere.
   `ruff check` still lints them; only the formatter steps back.
@@ -91,6 +85,7 @@ Use `uv run ...` unless the package is installed into the active global Python.
 | Rule | Enforcement |
 |---|---|
 | Python CLI, RPC/JSONL, and MCP responses use `qmtcli.wire_json.encode`; non-finite values are JSON `null`. | Local/CI: `uv run --extra dev ruff check --config scripts/wire-json.ruff.toml src/qmtcli/cli.py src/qmtcli/mcp_server.py`; consumer-side parsing tests in `tests/test_serialization.py` and `tests/test_mcp_server.py`. |
+| Deploy only the shipped bridge bundle; an explicit path is a candidate, not a source of trust. | `bootstrap._verified_bundle` checks every asset before writing. Local/CI: `uv run --extra dev pytest -q`; `uv build --wheel --out-dir target/ci-bridge-wheel`, then `uv run --extra dev python scripts/check_bridge_wheel.py target/ci-bridge-wheel`. |
 
 ## Common Agent Tasks
 

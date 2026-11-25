@@ -12,7 +12,7 @@ The code that runs *inside* the full QMT client, not the CLI. `src/qmtcli` talks
 
 ## Why the entry point has two names
 
-`daqmt_server.py` and the client's `D:/DFZQxtqmt_client_real_win64/python/大QMT.py` are byte-identical (`c9e0513315898306e3710805ac40dc664e9cf95b183e9b17c5e66b2d547924a6`). The installer copies one to the other; QMT loads the file under the name the operator picks. Only one copy lives here.
+The installer copies `daqmt_server.py` into the QMT client's `python/` directory as `大QMT.py`. `bridge/` is the canonical source; the Python wheel ships the same assets. Bootstrap computes expected digests from that bundle, not from a supplied path or a manually copied pin.
 
 ## Which copy the client runs, and why editing this directory does nothing
 
@@ -31,8 +31,7 @@ So this directory is the source of truth, not the running code. Three consequenc
   with `invalid or modified bridge startup configuration`.
 - The imported modules live for the whole strategy run, so even a correct edit needs a strategy restart.
 
-`src/qmtcli/bootstrap.py --apply` copies only the entry point to `大QMT.py`; nothing in this repository
-copies the four sibling assets. Treat `resource_dir` as owned by whatever wrote `connection.json`.
+`qmtcli bootstrap --apply` copies the shipped bundle and records its digests. If `--bridge-src` is supplied, the entry point and every companion asset must match the shipped bundle before any file is written.
 
 ## What is deliberately absent
 
@@ -51,12 +50,12 @@ uv run qmtcli bootstrap --account <资金账号> --qmt-root <QMT 安装目录> -
 ```
 
 `--apply` runs `qmtcli-rs setup` when `connection.json` is absent, copies `大QMT.py`
-into `<QMT 安装目录>/python/`, deploys all five pinned assets into `resource_dir` and
+into `<QMT 安装目录>/python/`, deploys the pinned assets into `resource_dir` and
 retargets their digests in place.
 
-Steps: `qmt_root` → `bridge_source` (sha256 must equal the constant in
-`src/qmtcli/bootstrap.py`) → `strategy_file` (a differing file is reported, never
-overwritten) → `fixed_release` (pinned SHA-256, never downloaded) → `connection`
+Steps: `qmt_root` → `bridge_source` (the full shipped bundle is available and any override
+matches it) → `strategy_file` (report differences; `--apply` can overwrite with the verified
+bytes) → `fixed_release` (pinned SHA-256, never downloaded) → `connection`
 (written by `qmtcli-rs setup`, which owns the secret and its DACL) → `bridge_assets`
 (each pinned file present, byte-identical to the repository, and its digest recorded)
 → `assets_digests` (rewrites only that map) → `bridge_assets` again → `bridge_live`

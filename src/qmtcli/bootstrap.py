@@ -17,13 +17,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import urllib.request
 from pathlib import Path
 
-# The bridge entry point as it is shipped in this repository (bridge/README.md).
-BRIDGE_SHA256 = "6366e0981739d74c252e25bbc2e2311fd13259db60f8108c2091bec2b127b7bd"
+BRIDGE_ENTRY = "daqmt_server.py"
 STRATEGY_FILENAME = "大QMT.py"
 
 # The release artifact k-atana's gateway accepts by digest (qmtcli_transport.FIXED_SHA256).
@@ -32,7 +30,7 @@ FIXED_RELEASE_SHA256 = "7749aaece5b71f697cb0e6ebc5bf91d655d5353b94cfc7f66f5b64eb
 # Every file connection.json pins by sha256. The strategy refuses to start when one
 # is missing or differs, so deploying only the entry point leaves a half-installed bridge.
 PINNED_ASSETS = (
-    "daqmt_server.py",
+    BRIDGE_ENTRY,
     "daqmt_api.py",
     "daqmt_codec.py",
     "daqmt_stream.py",
@@ -87,26 +85,18 @@ def _pinned_assets(connection: Path) -> dict | None:
     return assets if isinstance(assets, dict) else None
 
 
-def _asset_states(source_dir: Path, resource: Path, pinned: dict | None = None) -> dict[str, dict]:
-    """Per asset: in the repo, deployed byte-identical, and digest recorded in the config.
-
-    A wrong digest matters as much as a wrong file: the strategy refuses to start on a
-    mismatch, so the file check alone would report green on a config that cannot boot.
-    """
+def _asset_states(resource: Path, expected: dict[str, str], pinned: dict | None) -> dict[str, dict]:
+    """Check the deployment and connection pin against the shipped artifact, not each other."""
     states: dict[str, dict] = {}
-    for name in PINNED_ASSETS:
-        src = source_dir / name
-        if not src.is_file():
-            states[name] = _step(name, False, f"missing in {source_dir}")
-            continue
+    for name, wanted in expected.items():
         dst = resource / name
         if not dst.is_file():
             states[name] = _step(name, False, "not deployed")
             continue
         digest = _sha256(dst)
-        if digest != _sha256(src):
-            states[name] = _step(name, False, f"DIFFERS from {src}")
-        elif pinned is not None and pinned.get(name) != digest:
+        if digest != wanted:
+            states[name] = _step(name, False, "DIFFERS from the shipped bridge bundle")
+        elif pinned is None or pinned.get(name) != wanted:
             states[name] = _step(name, False, "digest not pinned in connection.json")
         else:
             states[name] = _step(name, True, "current")
@@ -124,13 +114,8 @@ def _asset_step(states: dict[str, dict]) -> dict:
     return _step("bridge_assets", not stale, detail)
 
 
-def _retarget_assets(connection: Path, resource: Path) -> dict:
-    """Point connection.json.assets at the bytes now sitting in resource_dir.
-
-    Only the assets map is touched. The secret, account and flags belong to
-    qmtcli-rs setup, and the strategy refuses to start on a digest mismatch, so this
-    must run after the copies and before the next strategy start.
-    """
+def _retarget_assets(connection: Path, expected: dict[str, str]) -> dict:
+    """Update only the assets map, using the canonical bundle's digests."""
     try:
         config = json.loads(connection.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -139,11 +124,7 @@ def _retarget_assets(connection: Path, resource: Path) -> dict:
     if not isinstance(assets, dict):
         return _step("assets_digests", False, "connection.json has no assets map")
     changed = []
-    for name in PINNED_ASSETS:
-        asset = resource / name
-        if not asset.is_file():
-            return _step("assets_digests", False, f"missing {asset}")
-        digest = _sha256(asset)
+    for name, digest in expected.items():
         if assets.get(name) != digest:
             assets[name] = digest
             changed.append(name)
@@ -175,16 +156,32 @@ def release_path(host_dir: Path) -> Path:
     return host_dir / "releases" / FIXED_RELEASE_SHA256[:8] / "qmtcli-rs.exe"
 
 
-def _bridge_source(explicit: str | None) -> Path | None:
-    if explicit:
-        candidate = Path(explicit)
-        return candidate if candidate.is_file() else None
-    here = Path(__file__).resolve()
-    for parent in here.parents:  # repo checkout: <repo>/src/qmtcli/bootstrap.py -> <repo>/bridge
-        candidate = parent / "bridge" / "daqmt_server.py"
-        if candidate.is_file():
-            return candidate
-    return None
+def _shipped_source() -> Path:
+    package = Path(__file__).resolve().parent
+    # The wheel bundles the same source tree; it must not search unrelated ancestor directories.
+    if package.parent.name == "src" and (package.parent.parent / "pyproject.toml").is_file():
+        return package.parent.parent / "bridge" / BRIDGE_ENTRY
+    return package / BRIDGE_ENTRY
+
+
+def shipped_bridge_sha256() -> str | None:
+    """The digest doctor must see from the running bridge, never from an override."""
+    try:
+        return _sha256(_shipped_source())
+    except OSError:
+        return None
+
+
+def _verified_bundle(explicit: str | None) -> tuple[dict[str, bytes], dict[str, str]]:
+    source = _shipped_source()
+    bundle = {name: (source.parent / name).read_bytes() for name in PINNED_ASSETS}
+    expected = {name: hashlib.sha256(data).hexdigest() for name, data in bundle.items()}
+    if explicit and (candidate := Path(explicit).resolve()) != source.resolve():
+        for name, digest in expected.items():
+            path = candidate if name == BRIDGE_ENTRY else candidate.parent / name
+            if _sha256(path) != digest:
+                raise ValueError(f"{path} does not match shipped {name}")
+    return bundle, expected
 
 
 def _connection_target(connection: Path) -> tuple[str, str] | None:
@@ -253,27 +250,33 @@ def run(
         )
     )
 
-    source = _bridge_source(bridge_src)
-    source_ok = source is not None and _sha256(source) == BRIDGE_SHA256
-    steps.append(
-        _step(
-            "bridge_source",
-            source_ok,
-            f"{source} sha256={'match' if source_ok else 'missing or unexpected'}",
-        )
-    )
+    report = {
+        "ok": False,
+        "host_dir": str(host),
+        "account": account,
+        "applied": apply,
+        "steps": steps,
+        "manual_steps": [step.format(root=root or "<qmt-root>") for step in MANUAL_STEPS],
+    }
+    try:
+        bundle, expected = _verified_bundle(bridge_src)
+    except (OSError, ValueError) as exc:
+        steps.append(_step("bridge_source", False, f"bridge bundle not verified: {exc}"))
+        return report
+    digest = expected[BRIDGE_ENTRY]
+    steps.append(_step("bridge_source", True, f"{bridge_src or _shipped_source()} sha256={digest}"))
 
     if root is not None and (root / "python").is_dir():
         target = root / "python" / STRATEGY_FILENAME
-        if target.is_file() and _sha256(target) == BRIDGE_SHA256:
+        if target.is_file() and _sha256(target) == digest:
             steps.append(_step("strategy_file", True, f"{target} already current"))
-        elif apply and source_ok:
+        elif apply:
             existed = target.is_file()
-            shutil.copyfile(source, target)
+            target.write_bytes(bundle[BRIDGE_ENTRY])
             steps.append(
                 _step(
                     "strategy_file",
-                    _sha256(target) == BRIDGE_SHA256,
+                    _sha256(target) == digest,
                     f"{target} {'overwritten' if existed else 'copied'}",
                 )
             )
@@ -320,34 +323,28 @@ def run(
                 ", ".join(added) or "trading keys present: " + ", ".join(TRADING_DEFAULTS),
             )
         )
-    if source is not None:
-        states = _asset_states(source.parent, resource, _pinned_assets(connection))
-        stale = [name for name, state in states.items() if not state["ok"]]
-        if apply and stale and connection.is_file():
-            resource.mkdir(parents=True, exist_ok=True)
-            for name in PINNED_ASSETS:
-                shutil.copyfile(source.parent / name, resource / name)
-            steps.append(_retarget_assets(connection, resource))
-            states = _asset_states(source.parent, resource, _pinned_assets(connection))
-        steps.append(_asset_step(states))
+    pinned = _pinned_assets(connection)
+    states = _asset_states(resource, expected, pinned)
+    if apply and pinned is not None and any(not state["ok"] for state in states.values()):
+        resource.mkdir(parents=True, exist_ok=True)
+        for name, state in states.items():
+            if not state["ok"]:
+                (resource / name).write_bytes(bundle[name])
+        steps.append(_retarget_assets(connection, expected))
+        states = _asset_states(resource, expected, _pinned_assets(connection))
+    steps.append(_asset_step(states))
 
     probe = _probe(base_url, secret, _connection_target(connection))
     if probe is not None:
         running = probe.get("bridge_sha256")
-        fresh = running is not None and running == BRIDGE_SHA256
+        fresh = running == digest
         detail = str(probe)
         if probe.get("reachable") and not fresh:
-            detail = "running %s, on disk %s: restart the strategy in the client" % (
+            detail = "running %s, shipped %s: restart the strategy in the client" % (
                 running[:12] if running else "an unknown build",
-                BRIDGE_SHA256[:12],
+                digest[:12],
             )
         steps.append(_step("bridge_live", bool(probe.get("reachable")) and fresh, detail))
 
-    return {
-        "ok": all(step["ok"] for step in steps),
-        "host_dir": str(host),
-        "account": account,
-        "applied": apply,
-        "steps": steps,
-        "manual_steps": [step.format(root=root or "<qmt-root>") for step in MANUAL_STEPS],
-    }
+    report["ok"] = all(step["ok"] for step in steps)
+    return report
