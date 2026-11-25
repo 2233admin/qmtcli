@@ -12,7 +12,6 @@ suite) works without the optional ``mcp`` extra installed.
 
 from __future__ import annotations
 
-import json
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from typing import Any
 
@@ -21,7 +20,8 @@ import mcp.types as types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-from qmtcli.cli import AGENT_CAPABILITIES, _handle_rpc_request, _json_default, _scrub
+from qmtcli.cli import AGENT_CAPABILITIES, _handle_rpc_request
+from qmtcli.wire_json import encode
 
 # --- capability -> tool translation -------------------------------------------------------------
 
@@ -150,7 +150,7 @@ async def call_tool(
         request: dict[str, Any] = dict(arguments)
         request["command"] = command
         response = _handle_rpc_request(request, xtdc=xtdc)
-    text = json.dumps(_scrub(response), ensure_ascii=False, default=_json_default)
+    text = encode(response)
     return [types.TextContent(type="text", text=text)]
 
 
@@ -178,7 +178,7 @@ def build_server(xtdc: tuple[str, int] | None = None) -> Server:
 async def _serve(xtdc: tuple[str, int] | None = None) -> None:
     server = build_server(xtdc)
     # MCP stdio owns stdout for the JSONRPC wire protocol; nothing in this module (or in
-    # _handle_rpc_request/_json_default, both reused as-is from qmtcli.cli) prints to stdout.
+    # _handle_rpc_request or the shared wire encoder) prints to stdout.
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 

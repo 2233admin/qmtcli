@@ -128,14 +128,18 @@ def test_calendar_does_not_treat_uncovered_dates_as_closed(monkeypatch):
 
 def test_mcp_quote_output_normalizes_native_missing_price(monkeypatch):
     monkeypatch.setattr(
-        QMTGateway, "call_data", lambda *args, **kwargs: {"600519.SH": {"lastPrice": float("nan")}}
+        QMTGateway,
+        "call_data",
+        lambda *args, **kwargs: {
+            "600519.SH": {"lastPrice": float("nan"), "askPrice": [float("inf"), -float("inf")]}
+        },
     )
 
     result = anyio.run(call_tool, "qmt_full_tick", {"symbols": ["600519.SH"]})
 
     assert json.loads(result[0].text, parse_constant=lambda token: pytest.fail(token)) == {
         "ok": True,
-        "data": {"600519.SH": {"lastPrice": None}},
+        "data": {"600519.SH": {"lastPrice": None, "askPrice": [None, None]}},
     }
 
 

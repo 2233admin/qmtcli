@@ -9,76 +9,13 @@ import os
 import sys
 import threading
 import time
-from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from importlib import resources
 from typing import Any
 
 from qmtcli.gateway import QMTConnection, QMTGateway
 from qmtcli.account_session import AccountSession
-
-try:
-    import numpy as _np
-except ImportError:  # pragma: no cover - exercised only when numpy is absent
-    _np = None
-try:
-    import pandas as _pd
-except ImportError:  # pragma: no cover - exercised only when pandas is absent
-    _pd = None
-
-
-def _scrub(obj: Any) -> Any:
-    """Recursively replace NaN/NaT/NA leaves with None so json.dumps emits valid JSON null.
-
-    json's own encoder happily emits the non-standard ``NaN`` token for float('nan') and never
-    calls ``default`` for it, so this has to run before the value reaches json.dumps.
-    """
-    if isinstance(obj, dict):
-        return {key: _scrub(item) for key, item in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_scrub(item) for item in obj]
-    if _pd is not None and (obj is _pd.NaT or obj is _pd.NA):
-        return None
-    if isinstance(obj, float) and math.isnan(obj):
-        return None
-    return obj
-
-
-def _json_default(value: Any) -> Any:
-    if _pd is not None and isinstance(value, _pd.DataFrame):
-        if isinstance(value.index, _pd.RangeIndex):
-            records = value.to_dict(orient="records")
-        else:
-            # Keep a non-trivial index (commonly a time index) as a plain column instead of
-            # dropping it.
-            records = value.reset_index().to_dict(orient="records")
-        return _scrub(records)
-    if _pd is not None and isinstance(value, _pd.Series):
-        return _scrub(value.to_dict())
-    if _pd is not None and isinstance(value, _pd.Timestamp):
-        return value.isoformat()
-    if _np is not None and isinstance(value, _np.ndarray):
-        return _scrub(value.tolist())
-    if _np is not None and isinstance(value, _np.generic):
-        return _scrub(value.item())
-    if is_dataclass(value):
-        return _scrub(asdict(value))
-    if hasattr(value, "__dict__"):
-        return _scrub(value.__dict__)
-    if type(value).__module__.split(".")[0] == "xtquant":
-        # xtpythonclient pyd objects (XtAccountInfo, ...) expose plain attributes but
-        # have no __dict__; scrape the public, non-callable ones.
-        return _scrub(
-            {
-                name: attr
-                for name in dir(value)
-                if not name.startswith("_")
-                for attr in [getattr(value, name, None)]
-                if not callable(attr)
-            }
-        )
-    return str(value)
-
+from qmtcli.wire_json import encode
 
 _print_lock = threading.Lock()
 
@@ -86,11 +23,11 @@ _print_lock = threading.Lock()
 def _emit(obj: Any) -> None:
     """Thread-safe single-line JSON print used by the server loop and subscription callbacks."""
     with _print_lock:
-        print(json.dumps(_scrub(obj), ensure_ascii=False, default=_json_default), flush=True)
+        print(encode(obj), flush=True)
 
 
 def _print_json(value: Any) -> None:
-    print(json.dumps(_scrub(value), ensure_ascii=False, default=_json_default, indent=2))
+    print(encode(value, indent=2))
 
 
 _XTDATA_FIELDS_CACHE: dict[str, Any] | None = None

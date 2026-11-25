@@ -19,5 +19,9 @@ jobs:
         run: uv sync --extra dev
       - name: Lint
         run: uv run --extra dev ruff check .
+      - name: Enforce one Python wire encoder
+        run: >-
+          uv run --extra dev ruff check --config scripts/wire-json.ruff.toml
+          src/qmtcli/cli.py src/qmtcli/mcp_server.py
       - name: Run tests
         run: uv run --extra dev pytest -q

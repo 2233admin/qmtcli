@@ -86,6 +86,12 @@ Use `uv run ...` unless the package is installed into the active global Python.
   History: `ad500c6` removed them after a 2026-10-19 unconfirmed 000963 sell order, and `73a6769`
   restored them on 2026-11-08 by operator decision.
 
+## Enforced Rules
+
+| Rule | Enforcement |
+|---|---|
+| Python CLI, RPC/JSONL, and MCP responses use `qmtcli.wire_json.encode`; non-finite values are JSON `null`. | Local/CI: `uv run --extra dev ruff check --config scripts/wire-json.ruff.toml src/qmtcli/cli.py src/qmtcli/mcp_server.py`; consumer-side parsing tests in `tests/test_serialization.py` and `tests/test_mcp_server.py`. |
+
 ## Common Agent Tasks
 
 - To read the live bridge, use `qmtcli account` (Code Map) instead of a hand-rolled
