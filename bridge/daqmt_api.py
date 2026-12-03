@@ -258,6 +258,8 @@ class Service:
             )
         if effect == "trade" and not self.app.trading_enabled:
             raise ApiError("trading_disabled", "trading is disabled at startup", 403)
+        if effect == "trade" and self.app.dry_run:
+            raise ApiError("dry_run_write_disabled", "trading writes are disabled in dry-run", 403)
         if effect in ("data_write", "strategy_write") and not self.config.get(
             effect + "_enabled", False
         ):
