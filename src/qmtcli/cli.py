@@ -9,76 +9,13 @@ import os
 import sys
 import threading
 import time
-from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from importlib import resources
 from typing import Any
 
 from qmtcli.gateway import QMTConnection, QMTGateway
 from qmtcli.account_session import AccountSession
-
-try:
-    import numpy as _np
-except ImportError:  # pragma: no cover - exercised only when numpy is absent
-    _np = None
-try:
-    import pandas as _pd
-except ImportError:  # pragma: no cover - exercised only when pandas is absent
-    _pd = None
-
-
-def _scrub(obj: Any) -> Any:
-    """Recursively replace NaN/NaT/NA leaves with None so json.dumps emits valid JSON null.
-
-    json's own encoder happily emits the non-standard ``NaN`` token for float('nan') and never
-    calls ``default`` for it, so this has to run before the value reaches json.dumps.
-    """
-    if isinstance(obj, dict):
-        return {key: _scrub(item) for key, item in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_scrub(item) for item in obj]
-    if _pd is not None and (obj is _pd.NaT or obj is _pd.NA):
-        return None
-    if isinstance(obj, float) and math.isnan(obj):
-        return None
-    return obj
-
-
-def _json_default(value: Any) -> Any:
-    if _pd is not None and isinstance(value, _pd.DataFrame):
-        if isinstance(value.index, _pd.RangeIndex):
-            records = value.to_dict(orient="records")
-        else:
-            # Keep a non-trivial index (commonly a time index) as a plain column instead of
-            # dropping it.
-            records = value.reset_index().to_dict(orient="records")
-        return _scrub(records)
-    if _pd is not None and isinstance(value, _pd.Series):
-        return _scrub(value.to_dict())
-    if _pd is not None and isinstance(value, _pd.Timestamp):
-        return value.isoformat()
-    if _np is not None and isinstance(value, _np.ndarray):
-        return _scrub(value.tolist())
-    if _np is not None and isinstance(value, _np.generic):
-        return _scrub(value.item())
-    if is_dataclass(value):
-        return _scrub(asdict(value))
-    if hasattr(value, "__dict__"):
-        return _scrub(value.__dict__)
-    if type(value).__module__.split(".")[0] == "xtquant":
-        # xtpythonclient pyd objects (XtAccountInfo, ...) expose plain attributes but
-        # have no __dict__; scrape the public, non-callable ones.
-        return _scrub(
-            {
-                name: attr
-                for name in dir(value)
-                if not name.startswith("_")
-                for attr in [getattr(value, name, None)]
-                if not callable(attr)
-            }
-        )
-    return str(value)
-
+from qmtcli.wire_json import encode
 
 _print_lock = threading.Lock()
 
@@ -86,11 +23,11 @@ _print_lock = threading.Lock()
 def _emit(obj: Any) -> None:
     """Thread-safe single-line JSON print used by the server loop and subscription callbacks."""
     with _print_lock:
-        print(json.dumps(_scrub(obj), ensure_ascii=False, default=_json_default), flush=True)
+        print(encode(obj), flush=True)
 
 
 def _print_json(value: Any) -> None:
-    print(json.dumps(_scrub(value), ensure_ascii=False, default=_json_default, indent=2))
+    print(encode(value, indent=2))
 
 
 _XTDATA_FIELDS_CACHE: dict[str, Any] | None = None
@@ -182,13 +119,16 @@ AGENT_CAPABILITIES: dict[str, Any] = {
         {
             "name": "calendar",
             "rpc_command": "calendar",
-            "description": "Call xtdata.get_trading_calendar.",
+            "description": (
+                "Return SH/SZ trading dates. Bounded ranges in the published local calendar "
+                "work without QMT; other ranges use xtdata.get_trading_calendar."
+            ),
             "requires_account": False,
             "danger": "safe",
             "inputs": {
-                "market": "required, for example SH or SZ",
-                "start": "optional start_time",
-                "end": "optional end_time",
+                "market": "required, SH or SZ",
+                "start": "optional inclusive start date YYYYMMDD",
+                "end": "optional inclusive end date YYYYMMDD",
             },
         },
         {
@@ -1055,8 +995,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     calendar = subparsers.add_parser(
         "calendar",
-        help="call xtdata.get_trading_calendar",
-        description="Return trading calendar days for a market via xtdata.get_trading_calendar.",
+        help="list SH/SZ trading dates",
+        description=(
+            "Return trading dates. Bounded ranges covered by the local exchange calendar "
+            "work without QMT; other ranges use xtdata.get_trading_calendar."
+        ),
     )
     calendar.add_argument("market", help="Market such as SH, SZ")
     calendar.add_argument("--start", default="", help="Start date YYYYMMDD; default: ''")
@@ -1458,8 +1401,8 @@ def build_parser() -> argparse.ArgumentParser:
     buy = subparsers.add_parser(
         "buy",
         help="submit a fixed-price stock buy order through the strategy bridge",
-        description="Submit one limit buy order. A 202 reply means passorder returned, "
-        "not that the broker accepted it; check 'qmtcli account orders' for the outcome.",
+        description="Submit one limit buy order. A submitted response confirms a matching "
+        "order in the account order book, not a fill.",
     )
     buy.add_argument("symbol", help="Symbol such as 600519.SH")
     buy.add_argument(
@@ -1487,8 +1430,8 @@ def build_parser() -> argparse.ArgumentParser:
     sell = subparsers.add_parser(
         "sell",
         help="submit a fixed-price stock sell order through the strategy bridge",
-        description="Submit one limit sell order. A 202 reply means passorder returned, "
-        "not that the broker accepted it; check 'qmtcli account orders' for the outcome.",
+        description="Submit one limit sell order. A submitted response confirms a matching "
+        "order in the account order book, not a fill.",
     )
     sell.add_argument("symbol", help="Symbol such as 600519.SH")
     sell.add_argument(
@@ -1515,9 +1458,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     cancel = subparsers.add_parser(
         "cancel",
-        help="cancel an order by QMT order id through the strategy bridge",
-        description="Cancel one order by its m_strOrderSysID (the order_id reported by "
-        "'qmtcli account orders').",
+        help="request cancellation by QMT order id through the strategy bridge",
+        description="Request cancellation by the order_id reported by 'qmtcli account orders'. "
+        "A cancel_requested response confirms only that the signal was sent.",
     )
     cancel.add_argument("order_id", help="QMT order id (m_strOrderSysID)")
     cancel.add_argument(
@@ -1669,12 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _handle_order_command(args: argparse.Namespace) -> int:
-    """Place or cancel one order through the strategy bridge.
-
-    The bridge answers 202 as soon as passorder returns; that is not a
-    broker acknowledgement, so a caller that needs the outcome must read
-    `qmtcli account orders` afterwards.
-    """
+    """Submit an order or request cancellation through the strategy bridge."""
     from qmtcli import daqmt_market
 
     options = {
@@ -1728,6 +1666,9 @@ def _run_command(args: argparse.Namespace) -> int:
             )
             return 1
         return run_mcp_server(xtdc) if xtdc else run_mcp_server()
+    if args.command == "calendar":
+        _print_json(_dispatch_data_command("calendar", vars(args), xtdc=xtdc))
+        return 0
     if xtdc:
         QMTGateway.init_xtdc(*xtdc)
     if args.command == "capabilities":
@@ -1780,7 +1721,6 @@ def _run_command(args: argparse.Namespace) -> int:
         # part of DATA_COMMAND_NAMES, so it stays CLI-only and is never reachable over rpc/server.
         return _handle_watch_command(args)
     if args.command in {
-        "calendar",
         "sector-list",
         "sector-stocks",
         "sector",
@@ -1897,7 +1837,9 @@ def _handle_data_command(args: argparse.Namespace) -> Any:
     return _dispatch_data_command(args.command, vars(args))
 
 
-def _dispatch_data_command(command: str, params: dict[str, Any]) -> Any:
+def _dispatch_data_command(
+    command: str, params: dict[str, Any], *, xtdc: tuple[str, int] | None = None
+) -> Any:
     """Shared CLI/RPC data-command dispatch.
 
     ``params`` uses argparse dest names (market, symbol, symbols, fields, period, start, end,
@@ -1906,14 +1848,10 @@ def _dispatch_data_command(command: str, params: dict[str, Any]) -> Any:
     raw RPC/server request.
     """
     if command == "calendar":
-        market = params.get("market")
-        if not market:
-            raise ValueError("calendar requires market")
-        return QMTGateway.call_data(
-            "get_trading_calendar",
-            market,
-            start_time=params.get("start", ""),
-            end_time=params.get("end", ""),
+        from qmtcli.market_calendar import trading_days
+
+        return trading_days(
+            params.get("market", ""), params.get("start", ""), params.get("end", ""), xtdc=xtdc
         )
     if command == "sector-list":
         return QMTGateway.call_data("get_sector_list")
@@ -2346,6 +2284,8 @@ def _handle_rpc_data(
         raise ValueError("backend must be sdk or native")
     if backend == "native":
         return _native_dispatch(request, account_session)
+    if command == "calendar":
+        return _dispatch_data_command(command, request, xtdc=xtdc)
     if xtdc:
         QMTGateway.init_xtdc(*xtdc)
     if command == "account_snapshot":

@@ -1,4 +1,4 @@
-"""Tests for the pandas/numpy-aware ``_json_default`` used by _print_json/_emit.
+"""Tests for the Python wire encoder and the CLI transports that use it.
 
 Real xtdata calls such as get_market_data_ex/get_financial_data return pandas DataFrames (and
 sometimes Series, Timestamps, or numpy scalars) instead of plain dict/list/str values, so these
@@ -14,12 +14,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from qmtcli.cli import _emit, _json_default, _print_json, _rpc, _server
+from qmtcli.cli import _emit, _print_json, _rpc, _server
 from qmtcli.gateway import QMTGateway
+from qmtcli.wire_json import encode
 
 
 def _dump(value):
-    return json.loads(json.dumps(value, ensure_ascii=False, default=_json_default))
+    return json.loads(encode(value))
 
 
 def test_dataframe_with_range_index_becomes_plain_records():
@@ -45,7 +46,7 @@ def test_dataframe_with_time_index_keeps_time_as_a_column():
 def test_nan_becomes_json_null_not_the_nan_token():
     df = pd.DataFrame({"a": [1.0, float("nan")]})
 
-    raw = json.dumps(df, ensure_ascii=False, default=_json_default)
+    raw = encode(df)
 
     assert "NaN" not in raw
     out = json.loads(raw)
@@ -139,6 +140,10 @@ def test_xtquant_pyd_object_without_dict_scrapes_public_attributes():
         (np.array([12.5, float("nan")]), [12.5, None]),
         (np.array(float("nan")), None),
         (np.float32("nan"), None),
+        ([12.5, float("inf"), -float("inf")], [12.5, None, None]),
+        (np.array([float("inf"), -float("inf")]), [None, None]),
+        (np.float32("-inf"), None),
+        ({"nested": {"price": float("inf")}}, {"nested": {"price": None}}),
     ],
 )
 def test_json_output_normalizes_missing_values_for_strict_consumers(emit, value, expected, capsys):
@@ -155,7 +160,11 @@ def test_json_output_normalizes_missing_values_for_strict_consumers(emit, value,
 @pytest.mark.parametrize("transport", [_rpc, _server])
 def test_rpc_transports_emit_null_for_missing_quotes(transport, monkeypatch, capsys):
     monkeypatch.setattr(
-        QMTGateway, "call_data", lambda *args, **kwargs: {"600519.SH": {"lastPrice": float("nan")}}
+        QMTGateway,
+        "call_data",
+        lambda *args, **kwargs: {
+            "600519.SH": {"lastPrice": float("nan"), "askPrice": [float("inf"), -float("inf")]}
+        },
     )
     monkeypatch.setattr(
         "sys.stdin", io.StringIO('{"command":"full-tick","symbols":["600519.SH"]}\n')
@@ -164,5 +173,5 @@ def test_rpc_transports_emit_null_for_missing_quotes(transport, monkeypatch, cap
     assert transport() == 0
     assert json.loads(capsys.readouterr().out, parse_constant=lambda token: pytest.fail(token)) == {
         "ok": True,
-        "data": {"600519.SH": {"lastPrice": None}},
+        "data": {"600519.SH": {"lastPrice": None, "askPrice": [None, None]}},
     }

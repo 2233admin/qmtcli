@@ -318,7 +318,7 @@ def acceptance(
     calling passorder. The rejection probes send a price of 0.01, which keeps the
     amount under the cap and leaves the check under test as the one that fires.
     """
-    from qmtcli.bootstrap import BRIDGE_SHA256
+    from qmtcli.bootstrap import shipped_bridge_sha256
 
     rows: list[dict[str, Any]] = []
 
@@ -351,10 +351,11 @@ def acceptance(
         return {"ok": False, "accept": rows}
 
     running = health.get("bridge_sha256")
+    shipped = shipped_bridge_sha256()
     add(
         "bridge",
-        health.get("bridge_running") is True and running == BRIDGE_SHA256,
-        "running %s, on disk %s" % ((running or "unknown")[:12], BRIDGE_SHA256[:12]),
+        shipped is not None and health.get("bridge_running") is True and running == shipped,
+        "running %s, shipped %s" % ((running or "unknown")[:12], (shipped or "missing")[:12]),
     )
     add(
         "asset",

@@ -260,7 +260,7 @@ def test_place_order_sends_dry_run_only_when_asked(tmp_path, captured):
 
 def test_acceptance_passes_against_a_healthy_bridge(tmp_path, monkeypatch):
     host = _write_connection(tmp_path, max_order_amount=500000)
-    monkeypatch.setattr("qmtcli.bootstrap.BRIDGE_SHA256", "a" * 64)
+    monkeypatch.setattr("qmtcli.bootstrap.shipped_bridge_sha256", lambda: "a" * 64)
     monkeypatch.setattr(
         daqmt_market, "get", lambda *a, **k: {"bridge_running": True, "bridge_sha256": "a" * 64}
     )

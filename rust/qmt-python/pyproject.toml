@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin==1.12.6"]
+build-backend = "maturin"
+
+[project]
+name = "qmtcli-rs"
+dynamic = ["version"]
+requires-python = ">=3.11"
+description = "Read-only Big QMT public market data from Rust"
+license = "MIT"
+
+[tool.maturin]
+bindings = "pyo3"
+module-name = "qmtcli_rs"

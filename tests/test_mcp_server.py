@@ -91,47 +91,78 @@ def test_build_tool_specs_count_matches_capabilities_minus_exclusions():
     assert len(build_tool_specs()) == expected
 
 
-def test_call_tool_dispatches_qmt_calendar_through_call_data(monkeypatch):
-    calls = []
+@pytest.mark.parametrize("market", ["SH", "SZ"])
+@pytest.mark.parametrize(
+    ("start", "end", "days"),
+    [
+        ("20261001", "20261007", []),
+        ("20260930", "20261009", ["20260930", "20261008", "20261009"]),
+        ("20261010", "20261010", []),
+        ("20270102", "20270103", []),
+    ],
+)
+def test_calendar_answers_published_dates_without_qmt(monkeypatch, market, start, end, days):
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("QMT unavailable")
 
-    def fake_call_data(method, *args, **kwargs):
-        calls.append((method, args, kwargs))
-        return {"method": method}
+    monkeypatch.setattr(QMTGateway, "call_data", unavailable)
+    monkeypatch.setattr(QMTGateway, "init_xtdc", unavailable)
+    result = anyio.run(
+        call_tool, "qmt_calendar", {"market": market, "start": start, "end": end}, ("token", 58620)
+    )
+    assert json.loads(result[0].text) == {"ok": True, "data": days}
 
-    monkeypatch.setattr(QMTGateway, "call_data", fake_call_data)
 
-    result = anyio.run(call_tool, "qmt_calendar", {"market": "SH"})
+def test_calendar_does_not_treat_uncovered_dates_as_closed(monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("QMT unavailable")
 
-    assert len(result) == 1
-    assert result[0].type == "text"
-    payload = json.loads(result[0].text)
-    assert payload["ok"] is True
-    assert calls == [("get_trading_calendar", ("SH",), {"start_time": "", "end_time": ""})]
+    monkeypatch.setattr(QMTGateway, "call_data", unavailable)
+    result = anyio.run(
+        call_tool,
+        "qmt_calendar",
+        {"market": "SH", "start": "20261231", "end": "20270104"},
+    )
+    assert json.loads(result[0].text)["ok"] is False
 
 
 def test_mcp_quote_output_normalizes_native_missing_price(monkeypatch):
     monkeypatch.setattr(
-        QMTGateway, "call_data", lambda *args, **kwargs: {"600519.SH": {"lastPrice": float("nan")}}
+        QMTGateway,
+        "call_data",
+        lambda *args, **kwargs: {
+            "600519.SH": {"lastPrice": float("nan"), "askPrice": [float("inf"), -float("inf")]}
+        },
     )
 
     result = anyio.run(call_tool, "qmt_full_tick", {"symbols": ["600519.SH"]})
 
     assert json.loads(result[0].text, parse_constant=lambda token: pytest.fail(token)) == {
         "ok": True,
-        "data": {"600519.SH": {"lastPrice": None}},
+        "data": {"600519.SH": {"lastPrice": None, "askPrice": [None, None]}},
     }
 
 
 def test_mcp_native_quote_backend_uses_public_dispatch(monkeypatch):
     from qmtcli import native_quote
 
-    monkeypatch.setattr(native_quote, "query_native_full_tick",
-                        lambda *args: {"600000.SH": {"time": 123, "lastPrice": 9.5}})
-    result = anyio.run(call_tool, "qmt_full_tick", {
-        "symbols": ["600000.SH"], "backend": "native", "path": "QMT",
-    })
+    monkeypatch.setattr(
+        native_quote,
+        "query_native_full_tick",
+        lambda *args: {"600000.SH": {"time": 123, "lastPrice": 9.5}},
+    )
+    result = anyio.run(
+        call_tool,
+        "qmt_full_tick",
+        {
+            "symbols": ["600000.SH"],
+            "backend": "native",
+            "path": "QMT",
+        },
+    )
     assert json.loads(result[0].text) == {
-        "ok": True, "data": {"600000.SH": {"time": 123, "lastPrice": 9.5}},
+        "ok": True,
+        "data": {"600000.SH": {"time": 123, "lastPrice": 9.5}},
     }
 
 
@@ -183,7 +214,10 @@ def test_cli_main_mcp_without_mcp_extra_reports_clean_error(monkeypatch, capsys)
     assert main(["mcp"]) == 1
 
     payload = json.loads(capsys.readouterr().out)
-    assert payload == {"ok": False, "error": "mcp extra is not installed; pip install 'qmtcli[mcp]'"}
+    assert payload == {
+        "ok": False,
+        "error": "mcp extra is not installed; pip install 'qmtcli[mcp]'",
+    }
 
 
 def test_end_to_end_stdio_session_lists_and_calls_fields_tool():

@@ -34,10 +34,16 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/qmtcli"]
+include = ["/src/qmtcli/**", "/bridge/*.py", "/bridge/catalog.json", "/bridge/exchange_calendar.json"]
+dev-mode-dirs = ["src"]
+
+[tool.hatch.build.targets.wheel.sources]
+"src" = ""
+"bridge" = "qmtcli"
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/qmtcli/xtdata_fields.json" = "qmtcli/xtdata_fields.json"
+"bridge/exchange_calendar.json" = "qmtcli/exchange_calendar.json"
 
 [tool.uv]
 # GHSA (CVE-2026): cryptography <50.0.0 has a Bleichenbacher-oracle timing
@@ -62,9 +68,7 @@ select = [
 ]
 
 [tool.ruff.format]
-# bridge/ is sha256-pinned and deployed byte-identical to two other locations: one
-# editor reformat breaks the digest bootstrap.BRIDGE_SHA256 pins and the strategy
-# refuses to start. The files are format-clean; this keeps them byte-stable.
+# Bridge copies must be redeployed after any byte change, including formatting.
 exclude = ["bridge"]
 
 [tool.pytest.ini_options]

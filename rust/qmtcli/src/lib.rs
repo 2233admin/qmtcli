@@ -1,4 +1,9 @@
 //! Agent-facing dispatch; quote and account cores do not depend on this adapter.
+mod bridge_order;
+pub use bridge_order::{
+    BridgeUnavailable, RebalanceAccount, RebalanceBridge, RebalanceExposure, read_rebalance_account,
+};
+
 use bson::Bson;
 use qmt_quote::{QuoteClient, QuoteSession};
 use qmt_trade::{AccountSession, protocol::Operation};
@@ -23,6 +28,13 @@ enum Command {
     Instrument,
     Daily,
     Account(Operation),
+    LimitOrder(&'static str),
+    Cancel,
+    SmartOrder { preview: bool },
+    AlgoOrder { preview: bool },
+    RandomOrder { preview: bool },
+    AlgoTasks,
+    StockList,
 }
 struct Spec {
     name: &'static str,
@@ -30,6 +42,96 @@ struct Spec {
     description: &'static str,
 }
 const SPECS: &[Spec] = &[
+    Spec {
+        name: "buy",
+        command: Command::LimitOrder("buy"),
+        description: "Preview or submit a Big QMT limit buy through the strategy bridge",
+    },
+    Spec {
+        name: "sell",
+        command: Command::LimitOrder("sell"),
+        description: "Preview or submit a Big QMT limit sell through the strategy bridge",
+    },
+    Spec {
+        name: "cancel",
+        command: Command::Cancel,
+        description: "Preview or request cancellation by Big QMT system order ID",
+    },
+    Spec {
+        name: "smart-order-preview",
+        command: Command::SmartOrder { preview: true },
+        description: "Preview a Big QMT VWAP or TWAP limit plan without creating a task",
+    },
+    Spec {
+        name: "smart-order",
+        command: Command::SmartOrder { preview: false },
+        description: "Send a single-stock VWAP/TWAP limit plan to an explicitly enabled Big QMT bridge",
+    },
+    Spec {
+        name: "algo-order-preview",
+        command: Command::AlgoOrder { preview: true },
+        description: "Preview Big QMT rule-based order parameters without creating a task",
+    },
+    Spec {
+        name: "random-order-preview",
+        command: Command::RandomOrder { preview: true },
+        description: "Preview a Big QMT fixed-price random-volume plan without creating a task",
+    },
+    Spec {
+        name: "algo-order",
+        command: Command::AlgoOrder { preview: false },
+        description: "Send a capped Big QMT rule-based plan to an explicitly enabled bridge",
+    },
+    Spec {
+        name: "random-order",
+        command: Command::RandomOrder { preview: false },
+        description: "Send a capped Big QMT fixed-price random-volume plan to an explicitly enabled bridge",
+    },
+    Spec {
+        name: "algo-tasks",
+        command: Command::AlgoTasks,
+        description: "Read Big QMT task IDs and statuses for the bound stock account",
+    },
+    Spec {
+        name: "watchlist-groups",
+        command: Command::StockList,
+        description: "List groups directly under Big QMT 我的",
+    },
+    Spec {
+        name: "watchlist-stocks",
+        command: Command::StockList,
+        description: "Read a personal watchlist",
+    },
+    Spec {
+        name: "watchlist-create",
+        command: Command::StockList,
+        description: "Create a personal watchlist; requires apply=true",
+    },
+    Spec {
+        name: "watchlist-add",
+        command: Command::StockList,
+        description: "Add one stock to a personal watchlist; requires apply=true",
+    },
+    Spec {
+        name: "watchlist-remove",
+        command: Command::StockList,
+        description: "Remove one stock from a personal watchlist; requires apply=true",
+    },
+    Spec {
+        name: "basket-get",
+        command: Command::StockList,
+        description: "Read a named Big QMT basket",
+    },
+    Spec {
+        name: "basket-save",
+        command: Command::StockList,
+        description: "Save the full basket configuration; requires apply=true; never places orders",
+    },
+    Spec {
+        name: "basket-preview",
+        command: Command::StockList,
+        description: "Check each specified limit leg without saving or trading",
+    },
     Spec {
         name: "instrument-detail",
         command: Command::Instrument,
@@ -53,12 +155,12 @@ const SPECS: &[Spec] = &[
     Spec {
         name: "orders",
         command: Command::Account(Operation::Orders),
-        description: "Read native orders, optionally cancelable only",
+        description: "Read Big QMT or MiniQMT orders, optionally cancelable only",
     },
     Spec {
         name: "trades",
         command: Command::Account(Operation::Trades),
-        description: "Read native account trades",
+        description: "Read Big QMT or MiniQMT fills",
     },
     Spec {
         name: "account-snapshot",
@@ -115,12 +217,40 @@ pub fn failure(message: impl ToString) -> Value {
 }
 
 fn capabilities() -> Value {
+    let daqmt_commands = SPECS
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.command,
+                Command::LimitOrder(_)
+                    | Command::Cancel
+                    | Command::SmartOrder { .. }
+                    | Command::AlgoOrder { .. }
+                    | Command::RandomOrder { .. }
+                    | Command::AlgoTasks
+                    | Command::StockList
+                    | Command::Account(
+                        Operation::Asset
+                            | Operation::Positions
+                            | Operation::Orders
+                            | Operation::Trades,
+                    )
+            )
+        })
+        .map(|s| s.name)
+        .collect::<Vec<_>>();
     json!({"implementation":"rust","version":env!("CARGO_PKG_VERSION"),
-        "transport":["cli","rpc","jsonl-stdio"],"read_only":true,
-        "commands":SPECS.iter().filter(|s|!matches!(s.command,Command::Account(_)) || qmt_trade::TRANSPORT_AVAILABLE).map(|s|json!({"name":s.name,"description":s.description})).collect::<Vec<_>>(),
+        "transport":["cli","rpc","jsonl-stdio"],"read_only":false,
+        "commands":SPECS.iter().filter(|s|match s.command {
+            Command::Account(
+                Operation::Asset | Operation::Positions | Operation::Orders | Operation::Trades,
+            ) => true,
+            Command::Account(_) => qmt_trade::TRANSPORT_AVAILABLE,
+            _ => true,
+        }).map(|s|json!({"name":s.name,"description":s.description})).collect::<Vec<_>>(),
         "limits":{"symbols":1000,"request_bytes":MAX_REQUEST_BYTES},
         "account_transport_implemented":qmt_trade::TRANSPORT_AVAILABLE,
-        "backends":{"native":{"commands":["full-tick","asset","positions","orders","trades","account-snapshot"]},"formula":{"commands":["instrument-detail","daily-bars","full-tick"],"source":"client-cache","realtime":false,"limits":{"symbols":100,"daily_count":1000,"frame_bytes":qmt_quote::formula::MAX_FRAME},"daily_fields":["open","high","low","close","volume","amount"],"daily_dividend_type":"none","streaming":false,"compression":false}},
+        "backends":{"daqmt":{"commands":daqmt_commands,"requires_explicit_dry_run":true,"smart_order_submission":true,"smart_order_requires_bridge_opt_in":true,"split_order_requires_bridge_opt_in":true,"configuration_writes_require_apply":true},"native":{"commands":["full-tick","asset","positions","orders","trades","account-snapshot"]},"formula":{"commands":["instrument-detail","daily-bars","full-tick"],"source":"client-cache","realtime":false,"limits":{"symbols":100,"daily_count":1000,"frame_bytes":qmt_quote::formula::MAX_FRAME},"daily_fields":["open","high","low","close","volume","amount"],"daily_dividend_type":"none","streaming":false,"compression":false}},
         "unavailable":{"account_subscriptions":"unsolicited native events not implemented","mcp":"not implemented",
                        "bulk_history":"not implemented; formula daily close reads available","subscriptions":"not implemented"}})
 }
@@ -129,7 +259,13 @@ impl Runtime {
     pub fn handle(&mut self, request: &Value) -> Value {
         let mut response = match self.dispatch(request) {
             Ok(data) => json!({"ok":true,"data":data}),
-            Err(e) => failure(e),
+            Err(e) => {
+                let mut response = failure(&e);
+                if let Some(outcome) = e.downcast_ref::<bridge_order::UnknownOutcome>() {
+                    response["data"] = outcome.data();
+                }
+                response
+            }
         };
         if let Some(id) = request.get("id").filter(|id| !id.is_null()) {
             response["id"] = id.clone();
@@ -155,10 +291,36 @@ impl Runtime {
             "command":{"enum":SPECS.iter().flat_map(|s|if s.name.contains('-') {
                 vec![s.name.to_owned(),s.name.replace('-',"_")]
             } else {vec![s.name.to_owned()]}).collect::<Vec<_>>()},
-            "backend":{"enum":["native","formula"]},"path":{"type":"string","minLength":1},"symbols":{"type":"array","minItems":1,"maxItems":1000,"items":{"type":"string","pattern":"^[!-~]{1,64}$"}},
+            "backend":{"enum":["native","formula","daqmt"]},"path":{"type":"string","minLength":1},"symbols":{"type":"array","minItems":1,"maxItems":1000,"items":{"type":"string","pattern":"^[!-~]{1,64}$"}},
             "count":{"type":"integer","minimum":1,"maximum":1000},
             "account":{"type":"string","minLength":1,"maxLength":23,"pattern":"^[ -~]+$"},"account_type":{"enum":["STOCK","stock"]},"cancelable_only":{"type":"boolean"},
-            "quote_port":{"type":"integer","minimum":1,"maximum":65535},"timeout":{"type":"number","minimum":0.1,"maximum":60}},
+            "quote_port":{"type":"integer","minimum":1,"maximum":65535},"timeout":{"type":"number","minimum":0.1,"maximum":60},
+            "config":{"type":"string","minLength":1},"stock":{"type":"string","pattern":"^[0-9]{6}\\.(SH|SZ|BJ)$"},
+            "name":{"type":"string","minLength":1,"maxLength":80},
+            "apply":{"const":true},
+            "legs":{"type":"array","minItems":1,"maxItems":100,"items":{
+                "type":"object","required":["stock","side","volume"],"additionalProperties":false,
+                "properties":{"stock":{"type":"string","pattern":"^[0-9]{6}\\.(SH|SZ|BJ)$"},
+                   "side":{"enum":["buy","sell"]},"volume":{"type":"integer","minimum":1,"maximum":2147483647},
+                   "weight":{"type":"number","minimum":0,"maximum":1},"price":{"type":"number","exclusiveMinimum":0}},
+                "oneOf":[{"required":["weight"]},{"required":["price"]}]}},
+            "volume":{"type":"integer","minimum":1},"price":{"type":"number","exclusiveMinimum":0},
+            "user_order_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"},"dry_run":{"type":"boolean"},
+            "order_id":{"type":"string","minLength":1,"pattern":"\\S"},
+            "side":{"enum":["buy","sell"]},"algorithm":{"enum":["VWAP","TWAP"]},
+            "start_time":{"type":"string","pattern":"^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$"},
+            "end_time":{"type":"string","pattern":"^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$"},
+            "participation_pct":{"type":"number","minimum":0,"maximum":100},
+            "reference_price":{"type":"number","exclusiveMinimum":0},
+            "premium_pct":{"type":"number","minimum":0,"maximum":100},
+            "base_volume_pct":{"type":"number","exclusiveMinimum":0,"maximum":100},
+            "interval_seconds":{"type":"integer","minimum":1,"maximum":2147483647},
+            "price_band_pct":{"type":"number","minimum":0,"maximum":100},
+            "min_child_shares":{"type":"integer","minimum":1,"maximum":1000000},
+            "max_child_shares":{"type":"integer","minimum":1,"maximum":1000000},
+            "max_orders":{"type":"integer","minimum":1,"maximum":9999},
+            "duration_seconds":{"type":"integer","minimum":1,"maximum":86400},
+            "min_order_amount":{"type":"integer","minimum":0,"maximum":100000}},
             "allOf":[
                 {"if":{"properties":{"command":{"enum":["instrument-detail","instrument_detail","daily-bars","daily_bars"]}}},"then":{"required":["backend","path","symbols"],"properties":{"backend":{"const":"formula"}}}},
                 {"if":{"properties":{"backend":{"const":"formula"}},"required":["backend"]},"then":{"properties":{"symbols":{"maxItems":100,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9]{1,24}\\.(SH|SZ|BJ)$"}}}}},
@@ -167,14 +329,71 @@ impl Runtime {
                 {"if":{"properties":{"backend":{"const":"formula"}},"required":["backend"]},"then":{"propertyNames":{"enum":["id","command","backend","path","symbols","count","timeout"]}}},
                 {"if":{"properties":{"command":{"enum":["full-tick","full_tick"]}}},"then":{"required":["backend","path","symbols"]}},
                 {"if":{"properties":{"command":{"const":"doctor"}}},"then":{"required":["path"]}},
-                {"if":{"properties":{"command":{"enum":["asset","positions","orders","trades","account-snapshot","account_snapshot"]}}},"then":{"required":["backend","path","account"],"properties":{"backend":{"const":"native"}}}}
+                {"if":{"properties":{"command":{"enum":["buy","sell"]}}},"then":{"required":["backend","config","stock","volume","price","user_order_id","dry_run"],"properties":{"backend":{"const":"daqmt"}},"propertyNames":{"enum":["id","command","backend","config","stock","volume","price","user_order_id","dry_run"]}}},
+                {"if":{"properties":{"command":{"const":"cancel"}}},"then":{"required":["backend","config","order_id","dry_run"],"properties":{"backend":{"const":"daqmt"}},"propertyNames":{"enum":["id","command","backend","config","order_id","dry_run"]}}},
+                {"if":{"properties":{"command":{"enum":["smart-order-preview","smart_order_preview"]}}},"then":{
+                    "required":["backend","config","stock","volume","price","user_order_id","side","algorithm","start_time","end_time","participation_pct","min_order_amount"],
+                    "properties":{"backend":{"const":"daqmt"}},
+                    "propertyNames":{"enum":["id","command","backend","config","stock","volume","price","user_order_id","side","algorithm","start_time","end_time","participation_pct","min_order_amount"]}}},
+                {"if":{"properties":{"command":{"enum":["smart-order","smart_order"]}}},"then":{
+                    "required":["backend","config","stock","volume","price","user_order_id","side","algorithm","start_time","end_time","participation_pct","min_order_amount","dry_run"],
+                    "properties":{"backend":{"const":"daqmt"},"dry_run":{"const":false},"volume":{"maximum":2147483647}},
+                    "propertyNames":{"enum":["id","command","backend","config","stock","volume","price","user_order_id","side","algorithm","start_time","end_time","participation_pct","min_order_amount","dry_run"]}}},
+                {"if":{"properties":{"command":{"enum":["algo-order-preview","algo_order_preview"]}}},"then":{
+                    "required":["backend","config","stock","volume","reference_price","user_order_id","side","premium_pct","base_volume_pct","interval_seconds","price_band_pct"],
+                    "properties":{"backend":{"const":"daqmt"}},
+                    "dependentRequired":{"max_orders":["duration_seconds"],"duration_seconds":["max_orders"]},
+                    "if":{"required":["max_orders"]},"then":{"properties":{"interval_seconds":{"maximum":86400}}},
+                    "propertyNames":{"enum":["id","command","backend","config","stock","volume","reference_price","user_order_id","side","premium_pct","base_volume_pct","interval_seconds","price_band_pct","max_orders","duration_seconds"]}}},
+                {"if":{"properties":{"command":{"enum":["random-order-preview","random_order_preview"]}}},"then":{
+                    "required":["backend","config","stock","volume","price","user_order_id","side","min_child_shares","max_child_shares","interval_seconds","max_orders","duration_seconds","price_band_pct"],
+                    "properties":{"backend":{"const":"daqmt"},"interval_seconds":{"minimum":10,"maximum":86400}},
+                    "propertyNames":{"enum":["id","command","backend","config","stock","volume","price","user_order_id","side","min_child_shares","max_child_shares","interval_seconds","max_orders","duration_seconds","price_band_pct"]}}},
+                {"if":{"properties":{"command":{"enum":["algo-order","algo_order"]}}},"then":{
+                    "required":["backend","config","stock","volume","reference_price","user_order_id","side","premium_pct","base_volume_pct","interval_seconds","price_band_pct","max_orders","duration_seconds","dry_run"],
+                    "properties":{"backend":{"const":"daqmt"},"interval_seconds":{"maximum":86400},"volume":{"maximum":2147483647},"dry_run":{"const":false}},
+                    "propertyNames":{"enum":["id","command","backend","config","stock","volume","reference_price","user_order_id","side","premium_pct","base_volume_pct","interval_seconds","price_band_pct","max_orders","duration_seconds","dry_run"]}}},
+                {"if":{"properties":{"command":{"enum":["random-order","random_order"]}}},"then":{
+                    "required":["backend","config","stock","volume","price","user_order_id","side","min_child_shares","max_child_shares","interval_seconds","max_orders","duration_seconds","price_band_pct","dry_run"],
+                    "properties":{"backend":{"const":"daqmt"},"interval_seconds":{"minimum":10,"maximum":86400},"volume":{"maximum":2147483647},"dry_run":{"const":false}},
+                    "propertyNames":{"enum":["id","command","backend","config","stock","volume","price","user_order_id","side","min_child_shares","max_child_shares","interval_seconds","max_orders","duration_seconds","price_band_pct","dry_run"]}}},
+                {"if":{"properties":{"command":{"enum":["algo-tasks","algo_tasks"]}}},"then":{
+                    "required":["backend","config"],"properties":{"backend":{"const":"daqmt"}},
+                    "propertyNames":{"enum":["id","command","backend","config"]}}},
+                {"if":{"properties":{"command":{"enum":["watchlist-groups","watchlist_groups","watchlist-stocks","watchlist_stocks","watchlist-create","watchlist_create","watchlist-add","watchlist_add","watchlist-remove","watchlist_remove","basket-get","basket_get","basket-save","basket_save","basket-preview","basket_preview"]}}},
+                 "then":{"required":["backend","config"],"properties":{"backend":{"const":"daqmt"}}}},
+                {"if":{"properties":{"command":{"enum":["watchlist-stocks","watchlist_stocks","watchlist-create","watchlist_create","watchlist-add","watchlist_add","watchlist-remove","watchlist_remove","basket-get","basket_get","basket-save","basket_save"]}}},"then":{"required":["name"]}},
+                {"if":{"properties":{"command":{"enum":["watchlist-create","watchlist_create","watchlist-add","watchlist_add","watchlist-remove","watchlist_remove","basket-save","basket_save"]}}},"then":{"required":["apply"]}},
+                {"if":{"properties":{"command":{"enum":["watchlist-add","watchlist_add","watchlist-remove","watchlist_remove"]}}},"then":{"required":["stock"]}},
+                {"if":{"properties":{"command":{"enum":["basket-save","basket_save"]}}},"then":{"required":["legs"],"properties":{"legs":{"items":{"required":["weight"]}}}}},
+                {"if":{"properties":{"command":{"enum":["basket-preview","basket_preview"]}}},"then":{
+                    "required":["legs"],"properties":{"legs":{"items":{"required":["price"]}}},
+                    "propertyNames":{"enum":["id","command","backend","config","legs"]}}},
+                {"if":{"properties":{"command":{"enum":["orders","trades"]}}},"then":{"required":["backend"],"properties":{"backend":{"enum":["native","daqmt"]}},
+                    "if":{"properties":{"backend":{"const":"daqmt"}}},
+                    "then":{"required":["config"],"propertyNames":{"enum":["id","command","backend","config","cancelable_only"]}},
+                    "else":{"required":["path","account"]}}},
+                {"if":{"properties":{"command":{"const":"trades"},"backend":{"const":"daqmt"}},"required":["backend"]},"then":{"not":{"required":["cancelable_only"]}}},
+                {"if":{"properties":{"command":{"enum":["asset","positions"]}}},"then":{"required":["backend"],"properties":{"backend":{"enum":["native","daqmt"]}},"if":{"properties":{"backend":{"const":"daqmt"}}},"then":{"required":["config"],"propertyNames":{"enum":["id","command","backend","config"]}},"else":{"required":["path","account"]}}},
+                {"if":{"properties":{"command":{"enum":["account-snapshot","account_snapshot"]}}},"then":{"required":["backend","path","account"],"properties":{"backend":{"const":"native"}}}},
             ]})),
-            Command::Examples => Ok(json!([{"id":1,"command":"full_tick","backend":"native",
+            Command::Examples => Ok(json!([
+                {"id":20,"command":"asset","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json"},
+                {"id":21,"command":"positions","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json"},
+                {"id":1,"command":"full_tick","backend":"native",
                 "path":"D:\\QMT","symbols":["600000.SH","000001.SZ"]},
                 {"id":2,"command":"account_snapshot","backend":"native","path":"D:\\QMT","account":"YOUR_ACCOUNT"},
                 {"id":3,"command":"instrument-detail","backend":"formula","path":"D:\\QMT","symbols":["000001.SZ"]},
                 {"id":4,"command":"daily-bars","backend":"formula","path":"D:\\QMT","symbols":["000001.SZ","600000.SH"],"count":2},
-                {"id":5,"command":"full-tick","backend":"formula","path":"D:\\QMT","symbols":["000001.SZ","600000.SH"]}])),
+                {"id":5,"command":"full-tick","backend":"formula","path":"D:\\QMT","symbols":["600000.SH"]},
+                {"id":6,"command":"buy","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json","stock":"000001.SZ","volume":100,"price":10.0,"user_order_id":"preview-6","dry_run":true},
+                {"id":7,"command":"orders","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json","cancelable_only":true},
+                {"id":8,"command":"trades","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json"},
+                {"id":9,"command":"cancel","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json","order_id":"SYSTEM_ORDER_ID","dry_run":true},
+                {"id":10,"command":"smart-order-preview","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json","side":"buy","algorithm":"VWAP","stock":"000001.SZ","volume":100,"price":10.0,"user_order_id":"algo-preview-10","start_time":"10:00:00","end_time":"10:30:00","participation_pct":20,"min_order_amount":0},
+                {"id":11,"command":"algo-order-preview","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json","side":"buy","stock":"000001.SZ","volume":100,"reference_price":12.34,"user_order_id":"rules-preview-11","premium_pct":0,"base_volume_pct":10,"interval_seconds":60,"price_band_pct":5},
+                {"id":12,"command":"algo-tasks","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json"},
+                {"id":13,"command":"random-order-preview","backend":"daqmt","config":"D:\\QmtCli\\daqmt\\connection.json","side":"buy","stock":"000001.SZ","volume":1000,"price":12.34,"user_order_id":"random-preview-13","min_child_shares":100,"max_child_shares":300,"interval_seconds":60,"max_orders":10,"duration_seconds":1800,"price_band_pct":5}])),
             Command::Status => Ok(json!({"implementation":"rust","scope":"this process",
                 "quote_session_connected":self.quote.is_some(),"broker_login":"not checked",
                 "formula_session_connected":self.formula.is_some(),
@@ -205,6 +424,13 @@ impl Runtime {
             }
             Command::Daily => self.formula_read(request, qmt_quote::formula::ReadKind::Daily),
             Command::Account(operation) => self.account_query(request, operation),
+            Command::Cancel => bridge_order::cancel(request),
+            Command::LimitOrder(side) => bridge_order::submit(side, request),
+            Command::SmartOrder { preview } => bridge_order::smart_order(request, preview),
+            Command::AlgoOrder { preview } => bridge_order::algo_order(request, preview),
+            Command::RandomOrder { preview } => bridge_order::random_order(request, preview),
+            Command::AlgoTasks => bridge_order::algo_tasks(request),
+            Command::StockList => bridge_order::lists::request(spec.name, request),
         }
     }
 
@@ -276,6 +502,17 @@ impl Runtime {
     }
 
     fn account_query(&mut self, request: &Value, mut operation: Operation) -> Result<Value> {
+        if request["backend"] == "daqmt" {
+            return match operation {
+                Operation::Orders => bridge_order::orders(request),
+                Operation::Trades => bridge_order::trades(request),
+                Operation::Asset => bridge_order::asset(request),
+                Operation::Positions => bridge_order::positions(request),
+                _ => Err(
+                    "Big QMT account reads support asset, positions, orders and trades only".into(),
+                ),
+            };
+        }
         if request["backend"].as_str() != Some("native") {
             return Err("Rust account queries require explicit backend=native".into());
         }

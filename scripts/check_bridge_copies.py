@@ -7,9 +7,9 @@ file in ``resource_dir`` matches the digest pinned in ``connection.json``
 indistinguishable from a working change: the tests import this checkout, the
 client does not.
 
-This check reports the three copy states ``qmtcli bootstrap`` computes
-(``bridge_source``, ``strategy_file``, ``bridge_assets``) and exits 1 when one
-of them shows the running bridge is not this code.
+This check reports the three disk copy states ``qmtcli bootstrap`` computes
+(``bridge_source``, ``strategy_file``, ``bridge_assets``). It does not prove which
+version QMT loaded; use ``qmtcli doctor --accept`` for runtime acceptance.
 
 Run with: ``python scripts/check_bridge_copies.py [qmt_root]``
 """
@@ -32,7 +32,6 @@ def main() -> int:
         qmt_root=qmt_root,
         account="unknown",
         port=9001,
-        bridge_src=str(REPO_ROOT / "bridge" / "daqmt_server.py"),
     )
     steps = {step["name"]: step for step in result["steps"]}
 
@@ -51,9 +50,8 @@ def main() -> int:
 
     if failed:
         print(
-            "The bridge the client loads is not this checkout's code. Copy "
-            "bridge/daqmt_server.py to <qmt_root>/python/大QMT.py, deploy the pinned assets, "
-            "then restart the strategy in the client."
+            "The disk copies do not match the shipped bridge. Use qmtcli bootstrap --apply "
+            "to synchronize them, then restart the strategy and run qmtcli doctor --accept."
         )
     return 1 if failed else 0
 

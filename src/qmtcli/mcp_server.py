@@ -12,7 +12,6 @@ suite) works without the optional ``mcp`` extra installed.
 
 from __future__ import annotations
 
-import json
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from typing import Any
 
@@ -21,7 +20,8 @@ import mcp.types as types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
-from qmtcli.cli import AGENT_CAPABILITIES, _handle_rpc_request, _json_default, _scrub
+from qmtcli.cli import AGENT_CAPABILITIES, _handle_rpc_request
+from qmtcli.wire_json import encode
 
 # --- capability -> tool translation -------------------------------------------------------------
 
@@ -115,7 +115,9 @@ def build_tool_specs() -> list[dict[str, Any]]:
 
 def _tool_command_map() -> dict[str, str]:
     """tool name -> the command string _handle_rpc_request should dispatch on."""
-    return {_tool_name(command["name"]): _dispatch_command(command) for command in _included_commands()}
+    return {
+        _tool_name(command["name"]): _dispatch_command(command) for command in _included_commands()
+    }
 
 
 # --- dispatch ------------------------------------------------------------------------------------
@@ -123,13 +125,17 @@ def _tool_command_map() -> dict[str, str]:
 
 async def list_tools() -> list[types.Tool]:
     return [
-        types.Tool(name=spec["name"], description=spec["description"], inputSchema=spec["inputSchema"])
+        types.Tool(
+            name=spec["name"], description=spec["description"], inputSchema=spec["inputSchema"]
+        )
         for spec in build_tool_specs()
     ]
 
 
 async def call_tool(
-    name: str, arguments: dict[str, Any], xtdc: tuple[str, int] | None = None,
+    name: str,
+    arguments: dict[str, Any],
+    xtdc: tuple[str, int] | None = None,
 ) -> list[types.TextContent]:
     """Dispatch one MCP tool call through _handle_rpc_request, the shared rpc/server dispatch.
 
@@ -150,7 +156,7 @@ async def call_tool(
         request: dict[str, Any] = dict(arguments)
         request["command"] = command
         response = _handle_rpc_request(request, xtdc=xtdc)
-    text = json.dumps(_scrub(response), ensure_ascii=False, default=_json_default)
+    text = encode(response)
     return [types.TextContent(type="text", text=text)]
 
 
@@ -168,6 +174,7 @@ def build_server(xtdc: tuple[str, int] | None = None) -> Server:
     """Build the low-level mcp.server.Server, wired to AGENT_CAPABILITIES/_handle_rpc_request."""
     server = Server(name="qmtcli", version=_qmtcli_version())
     server.list_tools()(list_tools)
+
     async def dispatch(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
         return await call_tool(name, arguments, xtdc)
 
@@ -178,7 +185,7 @@ def build_server(xtdc: tuple[str, int] | None = None) -> Server:
 async def _serve(xtdc: tuple[str, int] | None = None) -> None:
     server = build_server(xtdc)
     # MCP stdio owns stdout for the JSONRPC wire protocol; nothing in this module (or in
-    # _handle_rpc_request/_json_default, both reused as-is from qmtcli.cli) prints to stdout.
+    # _handle_rpc_request or the shared wire encoder) prints to stdout.
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 

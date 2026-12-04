@@ -2,6 +2,8 @@
 
 The code that runs *inside* the full QMT client, not the CLI. `src/qmtcli` talks to it over loopback HTTP.
 
+See the [Big QMT architecture map](../docs/architecture.md) for caller paths, the Rust boundary, and the difference between an ordinary order and a broker algorithmic task.
+
 | File | Role |
 |---|---|
 | `daqmt_server.py` | Bridge entry point. Loaded by QMT as a strategy; serves `/api/health`, `/api/capabilities`, `/api/call`, `/api/stream`. |
@@ -9,16 +11,17 @@ The code that runs *inside* the full QMT client, not the CLI. `src/qmtcli` talks
 | `daqmt_codec.py` | Wire encoding for native values. |
 | `daqmt_stream.py` | Subscribe and push frames for callbacks. |
 | `catalog.json` | The 189 APIs / 410 targets of the 250807 SDK, with the mode and requirement flags the bridge enforces. |
+| `exchange_calendar.json` | Published exchange closures shared by the Python calendar query and the algorithm order guards. |
 
 ## Why the entry point has two names
 
-`daqmt_server.py` and the client's `D:/DFZQxtqmt_client_real_win64/python/大QMT.py` are byte-identical (`c9e0513315898306e3710805ac40dc664e9cf95b183e9b17c5e66b2d547924a6`). The installer copies one to the other; QMT loads the file under the name the operator picks. Only one copy lives here.
+The installer copies `daqmt_server.py` into the QMT client's `python/` directory as `大QMT.py`. `bridge/` is the canonical source; the Python wheel ships the same assets. Bootstrap computes expected digests from that bundle, not from a supplied path or a manually copied pin.
 
 ## Which copy the client runs, and why editing this directory does nothing
 
-`connection.json` carries `resource_dir` and a sha256 for each of the five files above. At strategy start
-`daqmt_server.py:94-104` requires `resource_dir` to be the directory that holds that `connection.json`,
-then refuses to start unless every asset there matches its pinned digest. On this host:
+`connection.json` carries `resource_dir` and a SHA-256 for each bridge asset. At strategy
+start the bridge requires `resource_dir` to hold `connection.json` and rejects files
+that differ from the recorded digests. On this host:
 
 ```
 C:/Users/Administrator/AppData/Local/QmtCli/daqmt/
@@ -31,8 +34,7 @@ So this directory is the source of truth, not the running code. Three consequenc
   with `invalid or modified bridge startup configuration`.
 - The imported modules live for the whole strategy run, so even a correct edit needs a strategy restart.
 
-`src/qmtcli/bootstrap.py --apply` copies only the entry point to `大QMT.py`; nothing in this repository
-copies the four sibling assets. Treat `resource_dir` as owned by whatever wrote `connection.json`.
+`qmtcli bootstrap --apply` copies the shipped bundle and records its digests. If `--bridge-src` is supplied, the entry point and every companion asset must match the shipped bundle before any file is written.
 
 ## What is deliberately absent
 
@@ -51,12 +53,12 @@ uv run qmtcli bootstrap --account <资金账号> --qmt-root <QMT 安装目录> -
 ```
 
 `--apply` runs `qmtcli-rs setup` when `connection.json` is absent, copies `大QMT.py`
-into `<QMT 安装目录>/python/`, deploys all five pinned assets into `resource_dir` and
+into `<QMT 安装目录>/python/`, deploys the pinned assets into `resource_dir` and
 retargets their digests in place.
 
-Steps: `qmt_root` → `bridge_source` (sha256 must equal the constant in
-`src/qmtcli/bootstrap.py`) → `strategy_file` (a differing file is reported, never
-overwritten) → `fixed_release` (pinned SHA-256, never downloaded) → `connection`
+Steps: `qmt_root` → `bridge_source` (the full shipped bundle is available and any override
+matches it) → `strategy_file` (report differences; `--apply` can overwrite with the verified
+bytes) → `fixed_release` (pinned SHA-256, never downloaded) → `connection`
 (written by `qmtcli-rs setup`, which owns the secret and its DACL) → `bridge_assets`
 (each pinned file present, byte-identical to the repository, and its digest recorded)
 → `assets_digests` (rewrites only that map) → `bridge_assets` again → `bridge_live`
@@ -76,23 +78,85 @@ Trading stays off unless `DAQMT_ALLOW_TRADING == '1'` (`:36`) or the config sets
 
 ## Order safety (2026-11)
 
-Orders go through dedicated endpoints `/api/order/buy` and `/api/order/sell` only. The generic `/api/call` rejects `passorder`, `algo_passorder`, `smart_algo_passorder` and all backtest order functions (`order_shares`, `order_value`, etc.) with HTTP 403.
+Ordinary orders use `/api/order/buy` and `/api/order/sell`. The generic `/api/call` still rejects `passorder`, `algo_passorder`, `smart_algo_passorder` and all backtest order functions (`order_shares`, `order_value`, etc.) with HTTP 403.
 
-Dedicated endpoints accept only `prType=11` (limit orders). Market orders, algorithmic orders and smart-algo orders are rejected.
+The ordinary endpoints accept only `prType=11` (limit orders). They never route a request to an algorithm.
 
-Validation order:
-1. Price band: limit price must be within `[DownStopPrice, UpStopPrice]` and on the tick grid
-2. Amount cap: `price * volume <= max_order_amount` (0 = no cap)
-3. Contract detail missing or invalid → reject, fail closed
+Before calling `passorder`, the bridge checks the amount cap (`0` disables the cap), the board's lot-size rule, then the price band and tick size. Missing contract detail, price limits, or tick size blocks submission.
 
-Dry-run (`"dry_run": true` in body or `dry_run: true` in `connection.json`) executes all validation but returns before `passorder`. It does not reserve an idempotency key.
+Rust uses `PUT /api/order/buy` or `PUT /api/order/sell` for previews. `PUT` always previews,
+even if the request omits `dry_run` or sets it to `false`. The running strategy advertises
+this contract as `limit_order_contract: "v1"` on `/api/health`. Older strategies must be
+updated before Rust can send order requests.
 
-Server-side idempotency: `user_order_id` is the reservation key. The bridge reserves it before validation, binds it to the full order intent (stock, price, volume, prType, direction), and uses it to detect duplicates. Same key + same terms → HTTP 200 `duplicate`. Same key + different terms → HTTP 409 `conflict`. Reservation is process-local; restart loses it but orders remain queryable by `orders()`.
+Existing `POST` callers can still preview with `"dry_run": true` in the request or in
+`connection.json`. A preview validates the order without reserving a key or calling
+`passorder`. Bridge-wide dry-run also blocks cancellation and generic SDK trading calls.
 
-After `passorder` returns, the bridge reads the order book back and looks for the row carrying `user_order_id` (three attempts, 0.2 s apart). Only then does it answer HTTP 202 `submitted`, with `order_id` and `broker_accepted: true`. This catches the case where QMT accepts the call and creates nothing: observed on a client whose trade channel was not ready after a restart, where `passorder` returned 0 and no order reached the book.
+The bridge reserves `user_order_id` with the full order intent. Local validation failure releases the key without sending an order. A confirmed submission with the same key and terms returns `200 duplicate`; changed terms return `409 conflict`. A pending or unknown submission returns `409 unknown` with `retry_safe: false`. Reservations are process-local. After a restart, reconcile orders and fills before submitting again.
 
-Unknown outcome: `passorder` exception, timeout, or a return with no matching row in the order book answers HTTP 502 `unknown` with `retry_safe: false`. The reservation moves to `outcome_unknown` and a later call with that key answers HTTP 409, never a duplicate. Do not auto-retry; query orders and deals first.
+After `passorder` returns, the bridge reports `202 submitted` only when the account order book contains exactly one row with the same key, symbol, direction, price and quantity, and a system order ID. An SDK exception or unconfirmed result returns `502 unknown` with `retry_safe: false`.
 
-`passorder_form` in `connection.json` selects the overload: `full` (default, 11 arguments, carries `userOrderId` so the read-back matches the remark), `no_key` (10 arguments, no `userOrderId`, read-back matches a row that is new since the pre-submit snapshot and has the same stock, direction, price and volume), `minimal` (9 arguments, no `quickTrade` either). Only `full` was verified live. Switch the form when a QMT build or a trading mode silently drops one of them; the read-back tells you which one landed.
+Live orders require `passorder_form=full`. The `no_key` and `minimal` settings still allow the bridge to start and preview orders, but cannot submit live orders because they do not pass `userOrderId`.
+
+`/api/order/cancel_by_id` returns `cancel_requested` only if the SDK confirms it sent a cancellation signal. An unconfirmed SDK return gives HTTP 502; an SDK exception gives HTTP 500. The bulk endpoints include only IDs with confirmed signals in `canceled_orders` and `canceled_sys_ids`. Check the order book for final cancellation status.
 
 Trades use `DEAL` datatype (not `TRADE`). Each deal includes `user_order_id`, `order_id`, `commission`, `price`, `volume`, `amount` and `direction`.
+
+## Smart VWAP/TWAP submission
+
+`POST /api/order/smart` requires an exact bound stock account and `dry_run:false`.
+The operator must separately enable `smart_trading_enabled` in `connection.json`;
+missing means disabled. Ordinary trading must also be enabled, bridge-wide dry-run
+must be off, and `max_order_amount` must be positive. Sell plans use the upper
+price limit to check the maximum notional. Rust requires `smart_order_contract: "v2"`
+and `smart_order_enabled: true` from `/api/health`; these do not prove broker permission.
+
+Before calling `smart_algo_passorder`, the bridge checks `TASK`, `ORDER` and `DEAL`
+for a matching remark and durably reserves the key in `smart-order-reservations.sqlite3`
+beside `connection.json`. Preserve this file across restarts and deployments.
+Algorithm-task keys cannot be reused across the smart, split or ordinary routes on this bridge.
+
+The SDK returns no task ID. `202 task_observed` means that the bridge read one task
+matching the account, remark, stock, side, algorithm code, quantity, limit and time
+window. The raw `task_status_code` may report rejection; `broker_accepted` is always
+null. Missing or ambiguous read-back returns `502 unknown`, and a repeated key returns
+`409 unknown`; neither permits an automatic retry. The bridge never falls back to a
+normal order. Rule-based and random-volume submissions are not supported by this route.
+
+The native overload and remark round-trip still require separate verification in an
+authorized simulation environment before enabling this path on a real account.
+
+## Rule and random volume submission
+
+`POST /api/order/split` uses the exact bound stock account, bridge authentication
+and explicit `dry_run:false`. It stays disabled unless `algo_trading_enabled`
+and ordinary trading are both on, global dry-run is off, and a positive amount
+cap is configured. Rust requires `split_order_contract: "v2"` and
+`split_order_enabled: true`. The generic SDK route remains blocked.
+
+The bridge constructs the SDK parameters itself. Rule mode uses `OrderType=1`
+and counterparty pricing (`prType=14`); the reference price is not sent to QMT
+as a limit. Random-volume uses `OrderType=2`, fixed `prType=11`, explicit child
+size bounds and zero premium. Both modes require explicit max order count and
+duration. The bridge checks the exchange upper price limit times the total
+quantity against the configured notional cap. It requires the order to end within
+the same continuous-auction session and repeats that check before dispatch.
+
+Both modes use the same ledger and `task_observed`/`unknown` contract as smart
+orders. No fallback, resend, or broker acceptance is inferred. The native
+overload, task read-back and inherited client settings still need an isolated
+broker simulator before enabling these routes on a real account.
+
+## Trading calendar for algorithm requests
+
+Smart and split submissions check the symbol's exchange and Shanghai date before
+reserving a key, then check them again immediately before calling QMT. The
+bundled calendar covers 2026 Shanghai and Shenzhen. Weekends, published holidays,
+uncovered markets or years, and a missing or unpinned calendar block submission
+without an SDK write. The bridge never treats an SDK calendar fallback as permission
+to trade. Previews, ordinary limit orders and cancellations are unchanged.
+
+Install updated calendar assets with the bridge and restart the strategy. Source
+announcements are recorded in `exchange_calendar.json`. A calendar check is not
+a check for a stock suspension or broker acceptance.

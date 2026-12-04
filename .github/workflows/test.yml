@@ -19,5 +19,13 @@ jobs:
         run: uv sync --extra dev
       - name: Lint
         run: uv run --extra dev ruff check .
+      - name: Enforce one Python wire encoder
+        run: >-
+          uv run --extra dev ruff check --config scripts/wire-json.ruff.toml
+          src/qmtcli/cli.py src/qmtcli/mcp_server.py
       - name: Run tests
         run: uv run --extra dev pytest -q
+      - name: Build wheel for bridge artifact check
+        run: uv build --wheel --out-dir target/ci-bridge-wheel
+      - name: Compare wheel bridge assets with the checkout
+        run: uv run --extra dev python scripts/check_bridge_wheel.py target/ci-bridge-wheel
