@@ -168,7 +168,10 @@ cargo +1.99.1-x86_64-pc-windows-gnu fmt --all -- --check
 
 自动测试不连接真实券商。账户 fixtures 为合成二进制及由既有 Python decoder
 产生的完整预期字段；包含 Int64 数量、中文备注和零委托 id，无真实账户数据。
-具体进度及实际运行回执仍归 `openspec/changes/account-session-stream/`。
+
+**2026-11-02 历史回执（Rust 0.3.0）**：MiniQMT 合成验收通过（16 次账户查询、2 次行情查询，各复用一个连接）；实际客户端登录被拒，未取得真实账户四段字段对账、心跳恢复或账户事件一致性的证据。正常登录后才能运行上面的实际环境检查。合成回执为本机研究目录 `recovery/formal-miniqmt-acceptance-synthetic.json`，实际环境预检见 `dist/rust/miniqmt-preflight.json`。
+
+同日 Big QMT 已安装客户端的只读 formula 路径通过 10 条 JSONL 请求检查；日线与快照来自旧缓存，不证明当日行情或实时订阅。该版本 Rust 测试为 54 项通过、1 项忽略；这些数字属于当时的运行，不代表当前版本已复验。
 
 本机 GNU dlltool 在 windows-sys 的导入库生成阶段曾停滞；已有 LLVM 的
 llvm-dlltool 可完成相同构建。本机验证命令在进程内把含该工具的私有目录
