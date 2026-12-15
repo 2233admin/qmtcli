@@ -158,3 +158,61 @@ fn oversized_line_is_discarded_without_losing_next_request() {
     assert_eq!(values[1]["id"], 9);
     assert_eq!(values[1]["ok"], true);
 }
+
+#[test]
+fn daqmt_asset_and_positions_reach_the_bridge_config_instead_of_the_old_refusal() {
+    let mut runtime = qmtcli_rs::Runtime::default();
+    let cap = runtime.handle(&json!({"command":"capabilities"}));
+    let daqmt = cap["data"]["backends"]["daqmt"]["commands"]
+        .as_array()
+        .unwrap();
+    let names = daqmt
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"asset"));
+    assert!(names.contains(&"positions"));
+
+    for command in ["asset", "positions"] {
+        let response = runtime.handle(&json!({
+            "command": command,
+            "backend": "daqmt",
+            "config": "Z:\\missing\\connection.json"
+        }));
+        assert_eq!(
+            response["ok"], false,
+            "{command} must fail without a bridge"
+        );
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("cannot open bridge connection.json"),
+            "{command}: {error}"
+        );
+        assert!(
+            !error.contains("orders and trades only"),
+            "{command}: {error}"
+        );
+    }
+}
+
+#[test]
+fn account_subcommand_validates_operation_and_config_flag() {
+    let base = env!("CARGO_BIN_EXE_qmtcli-rs");
+    let run = |args: &[&str]| {
+        let output = Command::new(base).args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?} must fail");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    assert!(run(&["account"]).contains("usage: qmtcli-rs account"));
+    assert!(run(&["account", "asset", "--config"]).contains("--config requires a file path"));
+    assert!(
+        run(&[
+            "account",
+            "asset",
+            "--config",
+            "Z:\\missing\\connection.json"
+        ])
+        .contains("cannot open bridge connection.json")
+    );
+    assert!(run(&["account", "asset", "--bogus"]).contains("unsupported account argument"));
+}

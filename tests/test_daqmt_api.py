@@ -8,7 +8,9 @@ looking inside QMT, while the defect is in the bridge.
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -51,3 +53,29 @@ def test_a_codec_result_passes_through(api):
     service = _service(api, _Codec({"$type": "sdk-object"}))
 
     assert service.encode(object()) == {"$type": "sdk-object"}
+
+
+@pytest.mark.parametrize("action", ["cancel_task", "pause_task", "resume_task"])
+def test_preview_refuses_generic_task_writes_before_calling_sdk(api, action):
+    catalog = json.loads((_API.parent / "catalog.json").read_text(encoding="utf-8"))
+    account = "OFFLINE"
+    context = SimpleNamespace(do_back_test=False)
+    app = SimpleNamespace(accountID=account, trading_enabled=True, dry_run=True)
+    app.sdk = api.Service(
+        app,
+        {
+            action: lambda *_: pytest.fail("native task write reached"),
+            "_validate_account_context": lambda *_: None,
+        },
+        SimpleNamespace(decode=lambda value: value),
+        catalog,
+    )
+    request = {
+        "api": f"global.{action}",
+        "params": {"taskId": "42", "accountId": account, "accountType": "STOCK"},
+    }
+
+    with pytest.raises(api.ApiError) as caught:
+        app.sdk.prepare_call(request, context, {"X-Bridge-Account": account})
+
+    assert (caught.value.status, caught.value.code) == (403, "dry_run_write_disabled")

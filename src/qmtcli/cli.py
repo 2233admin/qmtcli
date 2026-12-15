@@ -1401,8 +1401,8 @@ def build_parser() -> argparse.ArgumentParser:
     buy = subparsers.add_parser(
         "buy",
         help="submit a fixed-price stock buy order through the strategy bridge",
-        description="Submit one limit buy order. A 202 reply means passorder returned, "
-        "not that the broker accepted it; check 'qmtcli account orders' for the outcome.",
+        description="Submit one limit buy order. A submitted response confirms a matching "
+        "order in the account order book, not a fill.",
     )
     buy.add_argument("symbol", help="Symbol such as 600519.SH")
     buy.add_argument(
@@ -1430,8 +1430,8 @@ def build_parser() -> argparse.ArgumentParser:
     sell = subparsers.add_parser(
         "sell",
         help="submit a fixed-price stock sell order through the strategy bridge",
-        description="Submit one limit sell order. A 202 reply means passorder returned, "
-        "not that the broker accepted it; check 'qmtcli account orders' for the outcome.",
+        description="Submit one limit sell order. A submitted response confirms a matching "
+        "order in the account order book, not a fill.",
     )
     sell.add_argument("symbol", help="Symbol such as 600519.SH")
     sell.add_argument(
@@ -1458,9 +1458,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     cancel = subparsers.add_parser(
         "cancel",
-        help="cancel an order by QMT order id through the strategy bridge",
-        description="Cancel one order by its m_strOrderSysID (the order_id reported by "
-        "'qmtcli account orders').",
+        help="request cancellation by QMT order id through the strategy bridge",
+        description="Request cancellation by the order_id reported by 'qmtcli account orders'. "
+        "A cancel_requested response confirms only that the signal was sent.",
     )
     cancel.add_argument("order_id", help="QMT order id (m_strOrderSysID)")
     cancel.add_argument(
@@ -1612,12 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _handle_order_command(args: argparse.Namespace) -> int:
-    """Place or cancel one order through the strategy bridge.
-
-    The bridge answers 202 as soon as passorder returns; that is not a
-    broker acknowledgement, so a caller that needs the outcome must read
-    `qmtcli account orders` afterwards.
-    """
+    """Submit an order or request cancellation through the strategy bridge."""
     from qmtcli import daqmt_market
 
     options = {

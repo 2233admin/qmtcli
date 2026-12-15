@@ -19,6 +19,12 @@ import pytest
 _SERVER = Path(__file__).resolve().parents[1] / "bridge" / "daqmt_server.py"
 
 
+class _HTTPError(Exception):
+    def __init__(self, status_code, *, reason=None):
+        super().__init__(reason)
+        self.status_code = status_code
+
+
 def _load_server():
     """Import the in-strategy server outside QMT.
 
@@ -29,7 +35,7 @@ def _load_server():
     tornado = types.ModuleType("tornado")
     web = types.ModuleType("tornado.web")
     web.RequestHandler = object
-    web.HTTPError = type("HTTPError", (Exception,), {})
+    web.HTTPError = _HTTPError
     iostream = types.ModuleType("tornado.iostream")
     ioloop = types.ModuleType("tornado.ioloop")
     ioloop.IOLoop = object
@@ -146,9 +152,10 @@ def test_a_main_board_order_off_the_lot_size_is_rejected(server):
         _guard(server, stock="600519.SH", volume=150)
 
 
-def test_a_contract_detail_without_a_price_band_refuses(server):
+@pytest.mark.parametrize("band", [{}, {"DownStopPrice": 314.56, "UpStopPrice": float("nan")}])
+def test_a_contract_detail_with_an_invalid_price_band_refuses(server, band):
     with pytest.raises(ValueError, match="no price band"):
-        _guard(server, detail={"PriceTick": 0.01})
+        _guard(server, detail={"PriceTick": 0.01, **band})
 
 
 def test_a_contract_detail_without_a_tick_refuses(server):
@@ -246,6 +253,21 @@ def test_a_dry_run_answers_without_reaching_passorder(server, monkeypatch):
     assert route.replies[0][1]["status"] == "dry_run"
 
 
+@pytest.mark.parametrize("handler_name", ["BuyHandler", "SellHandler"])
+def test_put_forces_preview_even_when_body_requests_live(server, monkeypatch, handler_name):
+    monkeypatch.setattr(server, "_SDK_CONFIG", {"max_order_amount": 0})
+    monkeypatch.setattr(
+        server, "passorder", lambda *args: pytest.fail("passorder reached"), raising=False
+    )
+    route = _OrderRoute({"stock": "300308.SZ", "price": 396.24, "volume": 100, "dry_run": False})
+    route._do_order = lambda **options: server._PlaceOrderMixin._do_order(route, **options)
+
+    getattr(server, handler_name).put(route)
+
+    assert route.replies[0][1]["status"] == "dry_run"
+    assert route.replies[0][1]["broker_accepted"] is None
+
+
 def test_a_resubmitted_key_answers_duplicate_without_passorder(server, monkeypatch):
     monkeypatch.setattr(server, "passorder", lambda *args: 0, raising=False)
     server._ORDER_RESERVATIONS.clear()
@@ -309,19 +331,16 @@ def test_an_unknown_outcome_is_not_reported_as_a_duplicate(server, monkeypatch):
     assert retry.replies[0][1]["status"] == "unknown"
 
 
-@pytest.mark.parametrize("form,expected", [("full", 11), ("no_key", 10), ("minimal", 9)])
-def test_each_form_sends_its_own_argument_count(server, monkeypatch, form, expected):
-    seen = []
-    monkeypatch.setattr(server, "passorder", lambda *args: seen.append(args) or 0, raising=False)
-    server._ORDER_RESERVATIONS.clear()
-
-    _route(
-        server,
-        {"stock": "300308.SZ", "price": 396.24, "volume": 100, "user_order_id": "form1"},
-        config={"max_order_amount": 0, "passorder_form": form},
+@pytest.mark.parametrize("form", ["no_key", "minimal"])
+def test_a_short_form_cannot_submit_live_without_an_identity_key(server, monkeypatch, form):
+    monkeypatch.setattr(
+        server, "passorder", lambda *args: pytest.fail("passorder reached"), raising=False
     )
+    body = {"stock": "300308.SZ", "price": 396.24, "volume": 100, "user_order_id": "short"}
+    config = {"max_order_amount": 0, "passorder_form": form}
 
-    assert len(seen[0]) == expected
+    assert _route(server, body, config=config).replies[0][0] >= 400
+    assert _route(server, body, config=config, dry_run=True).replies[0][1]["status"] == "dry_run"
 
 
 def test_the_full_form_carries_the_idempotency_key(server, monkeypatch):
@@ -338,19 +357,110 @@ def test_the_full_form_carries_the_idempotency_key(server, monkeypatch):
     assert seen[0][9] == "form2"
 
 
-def test_a_short_form_reads_the_new_row_back_by_shape(server, monkeypatch):
+@pytest.mark.parametrize(
+    ("keys", "price", "system_id"),
+    [
+        (("foreign-key",), 396.24, "143327"),
+        (("exact-key", "exact-key"), 396.24, "143327"),
+        (("exact-key",), 396.25, "143327"),
+        (("exact-key",), 396.24, ""),
+    ],
+)
+def test_full_form_only_confirms_one_exact_order(server, monkeypatch, keys, price, system_id):
     monkeypatch.setattr(server, "passorder", lambda *args: 0, raising=False)
-    monkeypatch.setattr(server, "_order_ids", lambda *args: set())
-    server._ORDER_RESERVATIONS.clear()
+    monkeypatch.setattr(server.time, "sleep", lambda _: None)
+    monkeypatch.setattr(server, "_ORDER_RESERVATIONS", {})
+    rows = [_FakeOrder(key) for key in keys]
+    for row in rows:
+        row.m_strOrderSysID = system_id
+        row.m_dLimitPrice = price
+    monkeypatch.setattr(server, "_query_orders", lambda *_: rows)
+    body = {"stock": "300308.SZ", "price": 396.24, "volume": 100, "user_order_id": "exact-key"}
+    request = _OrderRoute(body)
 
-    route = _route(
-        server,
-        {"stock": "300308.SZ", "price": 396.24, "volume": 100, "user_order_id": "form3"},
-        config={"max_order_amount": 0, "passorder_form": "minimal"},
+    server._PlaceOrderMixin._do_order(request)
+
+    code, reply = request.replies[0]
+    assert (code, reply.get("status"), reply.get("retry_safe")) == (502, "unknown", False)
+
+
+def test_a_rejected_order_does_not_reserve_the_submission_key(server, monkeypatch):
+    monkeypatch.setattr(server, "_ORDER_RESERVATIONS", {})
+    monkeypatch.setattr(
+        server, "passorder", lambda *args: pytest.fail("passorder reached"), raising=False
     )
+    body = {"stock": "300308.SZ", "price": 900.0, "volume": 100, "user_order_id": "rejected"}
+    replies = [_route(server, body).replies[0] for _ in range(2)]
+    assert [(code, data["status"]) for code, data in replies] == [(400, "rejected")] * 2
 
-    assert route.replies[0][0] == 202
-    assert route.replies[0][1]["order_id"] == "143327"
+
+@pytest.mark.parametrize(
+    ("sent", "code", "status"),
+    [
+        (False, 502, "cancel_not_confirmed"),
+        (True, 200, "cancel_requested"),
+    ],
+)
+def test_cancel_by_id_reports_signal_not_final_state(server, monkeypatch, sent, code, status):
+    monkeypatch.setattr(server, "cancel", lambda *args: sent, raising=False)
+    request = _OrderRoute({"order_sys_id": "143327", "account": "stock"})
+    request.get_argument = lambda name, default: default
+
+    server.CancelByIdHandler.post(request)
+
+    http, result = request.replies[0]
+    assert (http or 200, result["status"]) == (code, status)
+
+
+@pytest.mark.parametrize("name", ["CancelByIdHandler", "CancelOrderHandler", "CancelAllHandler"])
+def test_preview_refuses_ordinary_cancellation(server, monkeypatch, name):
+    monkeypatch.setattr(server, "_BRIDGE_SECRET", "fixture-secret")
+    monkeypatch.setattr(server, "_validate_account_context", lambda *_: None)
+    route_type = getattr(server, name)
+    route = object.__new__(route_type)
+    route.request = type(
+        "Request", (), {"headers": {"X-Bridge-Secret": "fixture-secret"}, "method": "POST"}
+    )()
+    route.application = type(
+        "App",
+        (),
+        {
+            "dry_run": True,
+            "trading_enabled": True,
+            "stopping": False,
+            "ContextInfo": None,
+            "accountID": "OFFLINE",
+        },
+    )()
+    replies = []
+    route.write_json = lambda _payload, status: replies.append(status)
+    route.finish = lambda: None
+
+    route.prepare()
+
+    assert replies == [403]
+
+
+@pytest.mark.parametrize(
+    ("route_name", "response_key"),
+    [("CancelOrderHandler", "canceled_sys_ids"), ("CancelAllHandler", "canceled_orders")],
+)
+def test_bulk_cancel_only_lists_ids_whose_signal_was_sent(
+    server, monkeypatch, route_name, response_key
+):
+    rows = [_FakeOrder("confirmed"), _FakeOrder("refused")]
+    for row, order_id in zip(rows, ("A", "B")):
+        row.m_strOrderSysID = order_id
+        row.m_nOrderStatus = 0
+    monkeypatch.setattr(server, "_query_orders", lambda *_: rows)
+    monkeypatch.setattr(server, "can_cancel_order", lambda *_: True, raising=False)
+    monkeypatch.setattr(server, "cancel", lambda order_id, *_: order_id == "A", raising=False)
+    route = _OrderRoute({"stock": "300308.SZ", "volume": 100})
+    route.get_argument = lambda _, default: default
+
+    getattr(server, route_name).post(route)
+
+    assert route.replies[0][1][response_key] == ["A"]
 
 
 @pytest.mark.parametrize("status,expected", [(50, "已报"), (54, "已撤"), (56, "已成交")])
@@ -402,3 +512,399 @@ def test_the_running_digest_comes_from_the_pinned_asset(server, tmp_path):
     )
     assert server._build_digest({}) is None
     assert server._build_digest({"resource_dir": str(tmp_path / "absent")}) is None
+
+
+def _attach_published_calendar(server, route, resource, condition):
+    name = "exchange_calendar.json"
+    data = (_SERVER.parent / name).read_bytes()
+    if condition != "missing_calendar":
+        (resource / name).write_bytes(data)
+    if condition != "unpinned_calendar":
+        server._SDK_CONFIG["assets"] = {name: hashlib.sha256(data).hexdigest()}
+    route.application.order_calendar = server._load_order_calendar(server._SDK_CONFIG)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "algorithm", "side", "readback", "expected", "calls"),
+    [
+        (False, "VWAP", "buy", "exact", 403, 0),
+        (None, "VWAP", "buy", "exact", 403, 0),
+        (True, "VWAP", "buy", "missing_account", 403, 0),
+        (True, "VWAP", "buy", "bridge_dry_run", 403, 0),
+        (True, "VWAP", "buy", "exact", 202, 1),
+        (True, "TWAP", "sell", "exact", 202, 1),
+        (True, "TWAP", "sell", "not_visible", 502, 1),
+        (True, "TWAP", "sell", "read_fails", 503, 0),
+        (True, "TWAP", "sell", "wrong_terms", 502, 1),
+        (True, "TWAP", "sell", "ambiguous", 502, 1),
+        (True, "VWAP", "buy", "exception", 502, 1),
+        (True, "VWAP", "buy", "old", 409, 0),
+        (True, "VWAP", "buy", "too_large", 400, 0),
+        (True, "VWAP", "buy", "dry_run", 400, 0),
+        (True, "TWAP", "sell", "sell_upper_cap", 400, 0),
+        (True, "VWAP", "buy", "missing_metadata", 400, 0),
+        (True, "VWAP", "buy", "holiday", 400, 0),
+        (True, "TWAP", "sell", "unknown_year", 400, 0),
+        (True, "TWAP", "sell", "crosses_into_holiday", 400, 0),
+        (True, "TWAP", "sell", "crosses_into_next_open", 400, 0),
+        (True, "TWAP", "sell", "missing_calendar", 400, 0),
+    ],
+)
+def test_smart_order_never_confuses_a_task_with_order_acceptance(
+    server, monkeypatch, tmp_path, enabled, algorithm, side, readback, expected, calls
+):
+    key = "isolated-smart-order"
+    typed_code = {"VWAP": 11, "TWAP": 12}[algorithm]
+    direction = {"buy": (23, 18), "sell": (24, 19)}[side]
+    body = {
+        "stock": "300308.SZ",
+        "price": 396.24,
+        "volume": 100,
+        "prType": 11,
+        "dry_run": readback == "dry_run",
+        "user_order_id": key,
+        "side": side,
+        "algorithm": algorithm,
+        "start_time": "10:00:00",
+        "end_time": "11:00:00",
+        "participation_pct": 25,
+        "min_order_amount": 100,
+    }
+    route = _OrderRoute(body, dry_run=readback == "bridge_dry_run")
+    route.application.trading_enabled = True
+    route.request.headers = (
+        {} if readback == "missing_account" else {"X-Bridge-Account": route._account()}
+    )
+    monkeypatch.setattr(server, "_ORDER_RESERVATIONS", {})
+    monkeypatch.setattr(
+        server,
+        "_SDK_CONFIG",
+        {
+            **({"smart_trading_enabled": enabled} if enabled is not None else {}),
+            "resource_dir": str(tmp_path),
+            "account_type": "STOCK",
+            "max_order_amount": {"too_large": 100, "sell_upper_cap": 40_000}.get(readback, 200_000),
+        },
+    )
+    _attach_published_calendar(server, route, tmp_path, readback)
+    now = {
+        "holiday": 1790816400,  # 2026-10-01 09:00 Shanghai
+        "unknown_year": 1799024400,  # 2027-01-04 09:00 Shanghai
+        "crosses_into_holiday": 1790730000,  # 2026-09-30 09:00 Shanghai
+    }.get(readback, 1791421200)  # 2026-10-08 09:00 Shanghai
+    monkeypatch.setattr(server.time, "time", lambda: now)
+    observed = types.SimpleNamespace(
+        m_nTaskId="9007199254740993",
+        m_strRemark=key,
+        m_strAccountID=route._account(),
+        m_stockCode="300308.SZ",
+        m_eOperationType=direction[1],
+        m_eOrderType=typed_code,
+        m_ePriceType=11,
+        m_dFixPrice=396.25 if readback == "wrong_terms" else 396.24,
+        m_nNum=100,
+        m_startTime=now + 3600,
+        m_endTime=now + 7200,
+        m_eStatus=3,
+    )
+    native = []
+
+    def submit(*args):
+        native.append(args)
+        if readback == "exception":
+            raise RuntimeError("fixture interrupted")
+
+    def tasks(account, account_type, kind):
+        nonlocal now
+        if kind == "DEAL":
+            if readback == "crosses_into_holiday":
+                now = 1790816400
+            elif readback == "crosses_into_next_open":
+                now = 1791507600
+        assert (account, account_type) == (route._account(), "STOCK")
+        assert kind in ("TASK", "ORDER", "DEAL")
+        if kind != "TASK" or readback == "not_visible":
+            return []
+        if readback == "read_fails":
+            raise RuntimeError("task book unavailable")
+        return (
+            [observed] * (2 if readback == "ambiguous" else 1)
+            if native or readback == "old"
+            else []
+        )
+
+    monkeypatch.setattr(server, "get_trade_detail_data", tasks, raising=False)
+    monkeypatch.setattr(
+        server,
+        "get_smart_algo_param",
+        lambda _: {
+            algorithm: [
+                {"key": "m_dLimitOverRate", "unit": "%", "valueRange": "0.00-100.00"},
+                {"key": "m_dMinAmountPerOrder", "unit": "", "valueRange": "0-100000"},
+                {"key": "m_nStopTradeForOwnHiLow", "enumValue": "0,1"},
+                *([] if readback == "missing_metadata" else [{"key": "m_strCmdRemark"}]),
+            ]
+        },
+        raising=False,
+    )
+    monkeypatch.setattr(server, "smart_algo_passorder", submit, raising=False)
+    monkeypatch.setattr(
+        server, "passorder", lambda *_: pytest.fail("ordinary order fallback"), raising=False
+    )
+    server.SmartOrderHandler.post(route)
+    code, reply = route.replies[-1]
+    assert code == expected, reply
+    assert len(native) == calls
+    if calls:
+        assert native[0][:-1] == (
+            direction[0],
+            1101,
+            route._account(),
+            "300308.SZ",
+            11,
+            396.24,
+            100,
+            "qmt",
+            2,
+            key,
+            algorithm,
+            "10:00:00",
+            "11:00:00",
+            {
+                "m_dLimitOverRate": 0.25,
+                "m_dMinAmountPerOrder": 100,
+                "m_nStopTradeForOwnHiLow": 1,
+                "m_strCmdRemark": key,
+            },
+        )
+        assert reply["broker_accepted"] is None
+        assert reply["retry_safe"] is False
+        if expected == 202:
+            assert (reply["status"], reply["task_id"], reply["task_status_code"]) == (
+                "task_observed",
+                "9007199254740993",
+                3,
+            )
+        else:
+            assert reply["status"] == "unknown"
+        server.SmartOrderHandler.post(route)
+        assert route.replies[-1][0] == 409
+        assert len(native) == 1
+        if readback == "not_visible":
+            # A new bridge process has no in-memory reservation and an empty task book.
+            server._ORDER_RESERVATIONS.clear()
+            server.SmartOrderHandler.post(route)
+            assert route.replies[-1][0] == 409
+            server._ORDER_RESERVATIONS.clear()
+            server._PlaceOrderMixin._do_order(route)
+            assert route.replies[-1][0] == 409
+            assert len(native) == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "condition", "status", "calls"),
+    [
+        ("rule", "match", 202, 1),
+        ("random", "match", 202, 1),
+        ("rule", "disabled", 403, 0),
+        ("random", "dry_run", 400, 0),
+        ("rule", "too_large_at_upper_band", 400, 0),
+        ("random", "crosses_close", 400, 0),
+        ("random", "precheck_runs_past_cutoff", 400, 0),
+        ("rule", "missing_account", 403, 0),
+        ("rule", "unknown", 502, 1),
+        ("random", "wrong_type", 502, 1),
+        ("rule", "holiday", 400, 0),
+        ("random", "unknown_year", 400, 0),
+        ("random", "crosses_into_holiday", 400, 0),
+        ("random", "crosses_into_next_open", 400, 0),
+        ("rule", "unknown_market", 400, 0),
+        ("random", "unpinned_calendar", 400, 0),
+    ],
+)
+def test_split_submission_has_a_separate_gate_and_never_replays(
+    server, monkeypatch, tmp_path, mode, condition, status, calls
+):
+    is_rule = mode == "rule"
+    price_type, kind = (14, 1) if is_rule else (11, 2)
+    key = "isolated-split"
+    body = {
+        "mode": mode,
+        "stock": "430001.BJ" if condition == "unknown_market" else "300308.SZ",
+        "price": 396.24,
+        "volume": 1000,
+        "user_order_id": key,
+        "dry_run": condition == "dry_run",
+        "side": "buy" if is_rule else "sell",
+        "interval_seconds": 60,
+        "price_band_pct": 5,
+        "max_orders": 10,
+        "duration_seconds": 600,
+        **(
+            {"premium_pct": 1, "base_volume_pct": 20}
+            if is_rule
+            else {"min_child_shares": 100, "max_child_shares": 300}
+        ),
+    }
+    route = _OrderRoute(body)
+    route.application.trading_enabled = True
+    route.request.headers = (
+        {} if condition == "missing_account" else {"X-Bridge-Account": route._account()}
+    )
+    now = {
+        "holiday": 1790820000,  # 2026-10-01 10:00 Shanghai
+        "unknown_year": 1799028000,  # 2027-01-04 10:00 Shanghai
+        "crosses_into_holiday": 1790733600,  # 2026-09-30 10:00 Shanghai
+    }.get(condition, 1791424800)  # 2026-10-08 10:00 Shanghai
+    if condition == "crosses_close":
+        now += 294 * 60  # 14:54; ten minutes would overrun
+    monkeypatch.setattr(server.time, "time", lambda: now)
+    monkeypatch.setattr(server, "_ORDER_RESERVATIONS", {})
+    monkeypatch.setattr(
+        server,
+        "_SDK_CONFIG",
+        {
+            "algo_trading_enabled": condition != "disabled",
+            "smart_trading_enabled": True,
+            "resource_dir": str(tmp_path),
+            "account_type": "STOCK",
+            "max_order_amount": 400_000 if condition == "too_large_at_upper_band" else 500_000,
+        },
+    )
+    _attach_published_calendar(server, route, tmp_path, condition)
+    native = []
+    task = types.SimpleNamespace(
+        m_nTaskId="9007199254740993",
+        m_strRemark=key,
+        m_strAccountID=route._account(),
+        m_stockCode="300308.SZ",
+        m_eOperationType=18 if is_rule else 19,
+        m_eOrderType=0 if condition == "wrong_type" else kind,
+        m_ePriceType=price_type,
+        m_dFixPrice=0.0 if is_rule else 396.24,
+        m_nNum=1000,
+        m_eStatus=3,
+        m_startTime=now,
+        m_endTime=now + 600,
+    )
+    monkeypatch.setattr(server, "algo_passorder", lambda *args: native.append(args), raising=False)
+    monkeypatch.setattr(
+        server, "passorder", lambda *_: pytest.fail("ordinary fallback"), raising=False
+    )
+    monkeypatch.setattr(
+        server, "smart_algo_passorder", lambda *_: pytest.fail("smart fallback"), raising=False
+    )
+
+    def tasks(_account, _type, book):
+        nonlocal now
+        if not native and book == "TASK" and condition == "precheck_runs_past_cutoff":
+            now += 294 * 60
+        if book == "DEAL":
+            if condition == "crosses_into_holiday":
+                now = 1790820000
+            elif condition == "crosses_into_next_open":
+                now = 1791511200
+        return [task] if native and book == "TASK" and condition != "unknown" else []
+
+    monkeypatch.setattr(server, "get_trade_detail_data", tasks, raising=False)
+    server.SplitOrderHandler.post(route)
+    http_status, receipt = route.replies[-1]
+    assert http_status == status, receipt
+    assert len(native) == calls
+    if not calls:
+        return
+    assert native[0][:-2] == (
+        23 if is_rule else 24,
+        1101,
+        route._account(),
+        "300308.SZ",
+        price_type,
+        0.0 if is_rule else 396.24,
+        1000,
+        "qmt",
+        2,
+        key,
+    )
+    assert native[0][-2] == {
+        "OrderType": kind,
+        "PriceType": price_type,
+        "PlaceOrderInterval": 60,
+        "SinglePriceRange": 0,
+        "PriceRangeType": 0,
+        "PriceRangeRate": 0.05,
+        "UseTrigger": 0,
+        "ValidTimeType": 0,
+        "ValidTimeElapse": 600,
+        "MaxOrderCount": 10,
+        **(
+            {"SuperPriceType": 0, "SuperPriceRate": 0.01, "VolumeType": 10, "VolumeRate": 0.2}
+            if is_rule
+            else {
+                "SingleNumMin": 100,
+                "SingleNumMax": 300,
+                "SuperPriceType": 0,
+                "SuperPriceRate": 0.0,
+            }
+        ),
+    }
+    assert receipt["broker_accepted"] is None and receipt["retry_safe"] is False
+    assert receipt["status"] == ("task_observed" if status == 202 else "unknown")
+    if status == 202:
+        assert receipt["task_id"] == "9007199254740993"
+    server._ORDER_RESERVATIONS.clear()
+    server.SplitOrderHandler.post(route)
+    assert route.replies[-1][0] == 409
+    assert len(native) == 1
+
+
+@pytest.mark.parametrize(
+    "handler_name,outcome",
+    [
+        ("AssetHandler", []),
+        ("AssetHandler", None),
+        ("AssetHandler", ConnectionError("broker link down")),
+        ("HoldingHandler", ConnectionError("broker link down")),
+        ("HoldingHandler", TimeoutError("broker read timed out")),
+        ("HoldingHandler", None),
+    ],
+)
+def test_native_account_read_unavailability_is_retryable(
+    server, monkeypatch, handler_name, outcome
+):
+    def read_detail(*_args):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(server, "get_trade_detail_data", read_detail, raising=False)
+    replies = []
+    handler = types.SimpleNamespace(
+        _account=lambda: "fixture",
+        get_argument=lambda _name, default: default,
+        write_json=replies.append,
+    )
+    with pytest.raises(server.tornado.web.HTTPError) as caught:
+        getattr(server, handler_name).get(handler)
+    assert caught.value.status_code == 503
+    assert replies == []
+
+
+def test_native_account_read_does_not_confuse_flat_positions_and_program_errors(
+    server, monkeypatch
+):
+    def read_detail(_account, _type, datatype, _strategy):
+        if datatype == "account":
+            raise ValueError("unclassified SDK failure")
+        return []
+
+    monkeypatch.setattr(server, "get_trade_detail_data", read_detail, raising=False)
+    replies = []
+    handler = types.SimpleNamespace(
+        _account=lambda: "fixture",
+        get_argument=lambda _name, default: default,
+        write_json=replies.append,
+    )
+    server.HoldingHandler.get(handler)
+    assert replies == [{}]
+    with pytest.raises(ValueError, match="unclassified SDK failure"):
+        server.AssetHandler.get(handler)

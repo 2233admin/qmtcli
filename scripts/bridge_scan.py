@@ -121,40 +121,49 @@ def main() -> int:
     found = {}
     symbols = sorted(universe)
     for start in range(0, len(symbols), CHUNK):
-        chunk = symbols[start:start + CHUNK]
-        query = urllib.parse.urlencode({
-            "symbols": ",".join(chunk),
-            "period": "1d",
-            "count": str(BARS),
-            "fields": "close,high,volume",
-            "dividend_type": "front",
-        })
+        chunk = symbols[start : start + CHUNK]
+        query = urllib.parse.urlencode(
+            {
+                "symbols": ",".join(chunk),
+                "period": "1d",
+                "count": str(BARS),
+                "fields": "close,high,volume",
+                "dividend_type": "front",
+            }
+        )
         try:
             payload = get(config, "/api/market/bars?" + query)["bars"]
         except OSError as exc:
             print(f"chunk {start} failed: {exc}", file=sys.stderr)
             return 1
         for symbol, frame in payload.items():
-            result = metrics(rows_of(frame, ["close", "high", "volume"]),
-                             universe[symbol]["lastClose"])
+            result = metrics(
+                rows_of(frame, ["close", "high", "volume"]), universe[symbol]["lastClose"]
+            )
             if result:
                 found[symbol] = result
 
-    limit = {symbol: (19.8 if symbol[:3] in ("300", "301", "688", "689") else 9.8)
-             for symbol in found}
+    limit = {
+        symbol: (19.8 if symbol[:3] in ("300", "301", "688", "689") else 9.8) for symbol in found
+    }
 
     passed = {
-        symbol: value for symbol, value in found.items()
+        symbol: value
+        for symbol, value in found.items()
         if value["close"] >= 3
-        and value["mom20"] > 0 and value["mom5"] > 0 and value["above20"] > 0
+        and value["mom20"] > 0
+        and value["mom5"] > 0
+        and value["above20"] > 0
         and value["vr"] >= 1.2
         and value["chg1"] < limit[symbol] - 0.2
     }
 
     emit(f"# 全市场趋势筛选 {stamp[:8]}")
     emit()
-    emit(f"行情时点 `{stamp}`；有效股票 {len(universe)} 只，涨 {up} 跌 {down}，"
-         f"拿到 {BARS} 根日线的 {len(found)} 只，通过 {len(passed)} 只。")
+    emit(
+        f"行情时点 `{stamp}`；有效股票 {len(universe)} 只，涨 {up} 跌 {down}，"
+        f"拿到 {BARS} 根日线的 {len(found)} 只，通过 {len(passed)} 只。"
+    )
     emit()
 
     ranks = {

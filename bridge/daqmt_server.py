@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import tornado.iostream
 import tornado.web
@@ -35,8 +35,7 @@ from tornado.ioloop import IOLoop
 
 _BRIDGE_SECRET = os.environ.get("DAQMT_BRIDGE_SECRET", "")
 _TRADING_ENABLED = os.environ.get("DAQMT_ALLOW_TRADING") == "1"
-# passorder has 8-, 9-, 10- and 11-argument overloads; only the 11-argument one
-# carries userOrderId, so the short forms cannot round-trip an idempotency key.
+# Keep reading older configs, but only the full form can carry an identity key.
 PASSORDER_FORMS = ("full", "no_key", "minimal")
 _HTTP_LOOP = None
 _HTTP_SERVER = None
@@ -110,6 +109,8 @@ def _read_startup_config(path=None):
             "account_type",
             "timeout",
             "trading_enabled",
+            "smart_trading_enabled",
+            "algo_trading_enabled",
             "data_write_enabled",
             "strategy_write_enabled",
             "dry_run",
@@ -148,6 +149,9 @@ def _read_startup_config(path=None):
         for flag in ("trading_enabled", "data_write_enabled", "strategy_write_enabled"):
             if type(config.get(flag)) is not bool:
                 raise ValueError()
+        for flag in ("smart_trading_enabled", "algo_trading_enabled"):
+            if type(config.get(flag, False)) is not bool:
+                raise ValueError()
         # Order-safety keys an older connection file predates; absent means dry_run off
         # and no per-order amount cap.
         if type(config.get("dry_run", False)) is not bool:
@@ -182,6 +186,7 @@ def _read_startup_config(path=None):
             "daqmt_codec.py",
             "daqmt_stream.py",
             "catalog.json",
+            "exchange_calendar.json",
         }
         if not isinstance(assets, dict) or set(assets) - names:
             raise ValueError()
@@ -366,14 +371,13 @@ def _order_to_dict(o):
 # ---------------------------------------------------------------------------
 
 
-def _query_positions(accountID, account_type):
-    return globals()["get_trade_detail_data"](accountID, account_type, "position", "qmt") or []
-
-
-def _query_account(accountID, account_type):
-    rows = globals()["get_trade_detail_data"](accountID, account_type, "account", "qmt")
-    if not rows:
-        raise RuntimeError("QMT returned no account data")
+def _account_rows(account_id, account_type, datatype):
+    try:
+        rows = globals()["get_trade_detail_data"](account_id, account_type, datatype, "qmt")
+    except (ConnectionError, TimeoutError) as exc:
+        raise tornado.web.HTTPError(503, reason="QMT account data temporarily unavailable") from exc
+    if rows is None or (datatype == "account" and isinstance(rows, (list, tuple)) and not rows):
+        raise tornado.web.HTTPError(503, reason="QMT account data temporarily unavailable")
     return rows
 
 
@@ -394,50 +398,33 @@ def _order_fingerprint(record):
     return (record["code"], record["direction"], record["price"], record["volume"])
 
 
-def _order_ids(accountID, account_type):
-    """Order ids present before a submission, so a new row can be spotted."""
-    try:
-        rows = _query_orders(accountID, account_type)
-    except Exception:
-        logger.exception("order book snapshot failed")
-        return set()
-    ids = set()
-    for row in rows:
-        try:
-            ids.add(_order_to_dict(row)["order_id"])
-        except Exception:
-            continue
-    return ids
-
-
-def _confirm_order(accountID, account_type, user_order_id, intent, known, attempts=3):
-    """Return the order-book row this submission created, or None.
-
-    QMT can accept a passorder call and still create nothing: observed when the
-    client's trade channel was not ready after a restart, where passorder
-    returned 0 and no order reached the book. Without this read-back a 202 would
-    look like success. The sleep blocks the loop briefly, but an accepted order
-    lands in the local book within milliseconds and this runs once per order.
-
-    The remark match is exact. The short passorder forms carry no userOrderId, so
-    they fall back to a row that is new since the pre-submit snapshot and has the
-    same stock, direction, price and volume.
-    """
+def _confirm_order(accountID, account_type, user_order_id, intent, attempts=3):
+    """Only a unique order-book row with our key and intent confirms submission."""
     for attempt in range(attempts):
         try:
             rows = _query_orders(accountID, account_type)
         except Exception:
             logger.exception("order read-back failed for %s", user_order_id)
             return None
+        match = None
         for row in rows:
             try:
                 record = _order_to_dict(row)
             except Exception:
                 continue
-            if user_order_id and record["user_order_id"] == user_order_id:
-                return record
-            if record["order_id"] not in known and _order_fingerprint(record) == intent:
-                return record
+            if record["user_order_id"] != user_order_id:
+                continue
+            order_id = record["order_id"]
+            if (
+                match is not None
+                or not isinstance(order_id, str)
+                or not order_id.strip()
+                or _order_fingerprint(record) != intent
+            ):
+                return None
+            match = record
+        if match is not None:
+            return match
         if attempt + 1 < attempts:
             time.sleep(0.2)
     return None
@@ -471,6 +458,7 @@ class BaseHandler(tornado.web.RequestHandler):
 
     trading_required = True
     account_required = True
+    allows_dry_run = False
 
     def set_default_headers(self):
         self.set_header("Content-Type", "application/json; charset=utf-8")
@@ -511,15 +499,15 @@ class BaseHandler(tornado.web.RequestHandler):
             raise tornado.web.HTTPError(
                 400, reason="requested account does not match bridge account"
             )
-        if (
-            self.request.method == "POST"
-            and self.trading_required
-            and not self.application.trading_enabled
-            and not self.application.dry_run
-        ):
-            self.write_json({"status": "error", "message": "trading is disabled"}, status=403)
-            self.finish()
-            return
+        if self.request.method == "POST" and self.trading_required:
+            if self.application.dry_run and not self.allows_dry_run:
+                self.write_json({"status": "error", "message": "write disabled in dry-run"}, 403)
+                self.finish()
+                return
+            if not self.application.trading_enabled and not self.application.dry_run:
+                self.write_json({"status": "error", "message": "trading is disabled"}, 403)
+                self.finish()
+                return
         if self.application.stopping:
             raise tornado.web.HTTPError(503, reason="bridge is stopping")
         # Keep one verified context for the request across later scheduler turns.
@@ -539,7 +527,7 @@ class HoldingHandler(BaseHandler):
 
     def get(self):
         account_type = _account_type(self.get_argument("account", "stock"))
-        positions = _query_positions(self._account(), account_type)
+        positions = _account_rows(self._account(), account_type, "position")
         out = {}
         for p in positions:
             try:
@@ -558,7 +546,7 @@ def _balance_value(account, field):
 
 
 def _money_value(account_id, account_type, field):
-    return _balance_value(_query_account(account_id, account_type)[0], field)
+    return _balance_value(_account_rows(account_id, account_type, "account")[0], field)
 
 
 class TotalMoneyHandler(BaseHandler):
@@ -593,6 +581,11 @@ class HealthHandler(BaseHandler):
                 "bridge_running": True,
                 "trading_enabled": self.application.trading_enabled,
                 "bridge_sha256": BRIDGE_SHA256,
+                "limit_order_contract": "v1",
+                "smart_order_contract": "v2",
+                "smart_order_enabled": _smart_order_enabled(self.application),
+                "split_order_contract": "v2",
+                "split_order_enabled": _split_order_enabled(self.application),
                 "capability_observation": "callable-only; not native liveness",
                 "capabilities": {
                     name: callable(getattr(self._ctx(), name, None)) for name in methods
@@ -603,7 +596,7 @@ class HealthHandler(BaseHandler):
 
 class AssetHandler(BaseHandler):
     def get(self):
-        account = _query_account(self._account(), "STOCK")[0]
+        account = _account_rows(self._account(), "STOCK", "account")[0]
         self.write_json(
             {
                 "account_id": self._account(),
@@ -752,15 +745,18 @@ def _order_guard(handler, stock, price, volume, price_type):
     reader = getattr(handler._ctx(), "get_instrument_detail", None)
     if not callable(reader):
         raise ValueError("contract detail is unavailable, refusing to price-check the order")
-    info = reader(stock)
+    try:
+        info = reader(stock)
+    except Exception:
+        raise ValueError("contract detail for %s is unavailable" % stock) from None
     if not isinstance(info, dict) or not info:
         raise ValueError("contract detail for %s is unavailable" % stock)
     upper = _safe_float(info.get("UpStopPrice"), 0.0)
     lower = _safe_float(info.get("DownStopPrice"), 0.0)
     tick = _safe_float(info.get("PriceTick"), 0.0)
-    if not upper or not lower:
+    if not (math.isfinite(lower) and math.isfinite(upper) and 0 < lower <= upper):
         raise ValueError("contract detail for %s carries no price band" % stock)
-    if not tick:
+    if not math.isfinite(tick) or tick <= 0:
         raise ValueError("contract detail for %s carries no tick size" % stock)
     if price > upper:
         raise ValueError("price %g is above the upper limit %g" % (price, upper))
@@ -768,6 +764,7 @@ def _order_guard(handler, stock, price, volume, price_type):
         raise ValueError("price %g is below the lower limit %g" % (price, lower))
     if abs(round(price / tick) * tick - price) > 1e-6:
         raise ValueError("price %g is not a multiple of the tick size %g" % (price, tick))
+    return upper
 
 
 class _PlaceOrderMixin(object):
@@ -775,7 +772,7 @@ class _PlaceOrderMixin(object):
 
     DIRECTION_CODE = None  # 23=buy, 24=sell
 
-    def _do_order(self):
+    def _do_order(self, *, preview=False):
         try:
             body = _parse_json_body(self)
             stock, price, volume, price_type, user_order_id = _order_intent(body)
@@ -792,7 +789,13 @@ class _PlaceOrderMixin(object):
                 status=400,
             )
             return
-        is_dry_run = self.application.dry_run or body.get("dry_run") is True
+        is_dry_run = preview or self.application.dry_run or body.get("dry_run") is True
+        if not is_dry_run and (_SDK_CONFIG or {}).get("passorder_form", "full") != "full":
+            self.write_json(
+                {"status": "rejected", "message": "live orders require passorder_form=full"},
+                status=400,
+            )
+            return
         if not is_dry_run:
             intent = {
                 "stock": stock,
@@ -802,15 +805,33 @@ class _PlaceOrderMixin(object):
                 "direction": self.DIRECTION_CODE,
             }
             with _RESERVATION_LOCK:
+                try:
+                    already_smart = _smart_key_recorded(user_order_id)
+                except (RuntimeError, OSError):
+                    self.write_json(
+                        {"status": "rejected", "message": "smart order ledger unreadable"}, 503
+                    )
+                    return
+                if already_smart:
+                    self.write_json(
+                        {
+                            "status": "unknown",
+                            "user_order_id": user_order_id,
+                            "broker_accepted": None,
+                            "retry_safe": False,
+                        },
+                        409,
+                    )
+                    return
                 reserved = _ORDER_RESERVATIONS.get(user_order_id)
                 if reserved is not None:
-                    if reserved["status"] == "outcome_unknown":
+                    if reserved["status"] != "submitted":
                         self.write_json(
                             {
                                 "status": "unknown",
                                 "user_order_id": user_order_id,
-                                "message": "a previous attempt with this user_order_id ended with an "
-                                "unknown outcome; reconcile the account before reusing it",
+                                "message": "submission is pending or unknown; reconcile the "
+                                "account before reusing this key",
                                 "broker_accepted": None,
                                 "retry_safe": False,
                             },
@@ -835,6 +856,9 @@ class _PlaceOrderMixin(object):
         try:
             _order_guard(self, stock, price, volume, price_type)
         except Exception as exc:
+            if not is_dry_run:
+                with _RESERVATION_LOCK:
+                    del _ORDER_RESERVATIONS[user_order_id]
             self.write_json(
                 {"status": "rejected", "message": str(exc), "user_order_id": user_order_id},
                 status=400,
@@ -853,9 +877,7 @@ class _PlaceOrderMixin(object):
                 }
             )
             return
-        form = (_SDK_CONFIG or {}).get("passorder_form", "full")
         intent = (stock, "buy" if self.DIRECTION_CODE == OPCODE_BUY else "sell", price, volume)
-        known = set() if form == "full" else _order_ids(self._account(), _account_type("stock"))
         try:
             # The documented expanded form puts userOrderId before ContextInfo.
             args = [
@@ -867,12 +889,11 @@ class _PlaceOrderMixin(object):
                 price,
                 volume,
                 "qmt",
+                2,
+                user_order_id,
+                self._ctx(),
             ]
-            if form in ("full", "no_key"):
-                args.append(2)
-            if form == "full":
-                args.append(user_order_id)
-            native_result = globals()["passorder"](*(args + [self._ctx()]))
+            native_result = globals()["passorder"](*args)
             if isinstance(native_result, int) and native_result < 0:
                 raise RuntimeError("passorder returned failure code {0}".format(native_result))
         except Exception as exc:
@@ -894,9 +915,7 @@ class _PlaceOrderMixin(object):
                 status=502,
             )
             return
-        record = _confirm_order(
-            self._account(), _account_type("stock"), user_order_id, intent, known
-        )
+        record = _confirm_order(self._account(), _account_type("stock"), user_order_id, intent)
         with _RESERVATION_LOCK:
             if user_order_id in _ORDER_RESERVATIONS:
                 _ORDER_RESERVATIONS[user_order_id]["status"] = (
@@ -909,7 +928,7 @@ class _PlaceOrderMixin(object):
             self.write_json(
                 {
                     "status": "unknown",
-                    "message": "passorder returned but the order is not in the account order book",
+                    "message": "passorder returned but no unique matching order was confirmed",
                     "user_order_id": user_order_id,
                     "broker_accepted": None,
                     "retry_safe": False,
@@ -928,28 +947,473 @@ class _PlaceOrderMixin(object):
         )
 
 
+def _smart_key_recorded(key, *, reserve=False):
+    """Record smart intents before SDK dispatch; an unknown survives strategy restart."""
+    from pathlib import Path
+
+    directory = (_SDK_CONFIG or {}).get("resource_dir")
+    if directory is None:
+        if reserve:
+            raise RuntimeError("smart orders require a durable ledger")
+        return False
+    path = Path(directory) / "smart-order-reservations.sqlite3"
+    if path.is_symlink():
+        raise RuntimeError("unsafe smart order ledger")
+    if not reserve and not path.exists():
+        return False
+    try:
+        import sqlite3
+    except ImportError:
+        raise RuntimeError("smart order ledger unavailable") from None
+    try:
+        with closing(sqlite3.connect(str(path), timeout=0.1)) as db, db:
+            if not reserve:
+                return (
+                    db.execute("SELECT 1 FROM smart_keys WHERE key = ?", (key,)).fetchone()
+                    is not None
+                )
+            db.execute("CREATE TABLE IF NOT EXISTS smart_keys (key TEXT PRIMARY KEY NOT NULL)")
+            return db.execute("INSERT OR IGNORE INTO smart_keys VALUES (?)", (key,)).rowcount == 0
+    except sqlite3.Error:
+        raise RuntimeError("smart order ledger unavailable") from None
+
+
+def _task_order_enabled(app, flag, sdk):
+    config = _SDK_CONFIG or {}
+    return (
+        config.get(flag) is True
+        and app.trading_enabled is True
+        and not app.dry_run
+        and config.get("account_type") == "STOCK"
+        and config.get("max_order_amount", 0) > 0
+        and bool(config.get("resource_dir"))
+        and callable(globals().get(sdk))
+        and callable(globals().get("get_trade_detail_data"))
+    )
+
+
+def _smart_order_enabled(app):
+    return _task_order_enabled(app, "smart_trading_enabled", "smart_algo_passorder") and callable(
+        globals().get("get_smart_algo_param")
+    )
+
+
+def _split_order_enabled(app):
+    return _task_order_enabled(app, "algo_trading_enabled", "algo_passorder")
+
+
+def _calendar_now(app, stock):
+    now = dt.datetime.fromtimestamp(time.time(), dt.timezone(dt.timedelta(hours=8)))
+    market = stock.rsplit(".", 1)[-1]
+    if app.order_calendar is None:
+        raise ValueError("published exchange calendar unavailable")
+    markets, closed_weekdays = app.order_calendar
+    day = now.date()
+    closed = closed_weekdays.get(str(day.year))
+    if market not in markets or closed is None:
+        raise ValueError("published exchange calendar does not cover %s %s" % (market, day))
+    if day.weekday() >= 5 or day.strftime("%m%d") in closed:
+        raise ValueError("%s exchange is closed on %s" % (market, day))
+    return now
+
+
+def _smart_times(app, stock, start, end):
+    now = _calendar_now(app, stock)
+    result = []
+    for value in (start, end):
+        if not isinstance(value, str) or not re.fullmatch(
+            r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", value
+        ):
+            raise ValueError("expected HH:MM:SS Shanghai exchange time")
+        hour, minute, second = map(int, value.split(":"))
+        result.append(int(now.replace(hour=hour, minute=minute, second=second).timestamp()))
+    if result[0] >= result[1] or result[1] <= now.timestamp():
+        raise ValueError("expected an ordered same-day window that has not ended")
+    return tuple(result)
+
+
+def _tagged_tasks(account, key):
+    rows = globals()["get_trade_detail_data"](account, "STOCK", "TASK")
+    if not isinstance(rows, list):
+        raise ValueError("invalid task book")
+    return [row for row in rows if row.m_strRemark == key]
+
+
+def _submit_task(handler, account, key, sdk, args, matches, before_send=None):
+    """One SDK attempt per key. Only a unique new matching TASK is evidence."""
+    receipt = {
+        "status": "unknown",
+        "user_order_id": key,
+        "broker_accepted": None,
+        "retry_safe": False,
+    }
+    with _RESERVATION_LOCK:
+        if key in _ORDER_RESERVATIONS:
+            handler.write_json(receipt, 409)
+            return
+        _ORDER_RESERVATIONS[key] = {"status": "outcome_unknown"}
+    try:
+        existing = _tagged_tasks(account, key)
+        if not existing:
+            for kind in ("ORDER", "DEAL"):
+                rows = globals()["get_trade_detail_data"](account, "STOCK", kind)
+                if not isinstance(rows, list):
+                    raise ValueError("invalid order or deal book")
+                if any(row.m_strRemark == key for row in rows):
+                    existing = True
+                    break
+        blocked = existing or _smart_key_recorded(key, reserve=True)
+    except Exception:
+        with _RESERVATION_LOCK:
+            del _ORDER_RESERVATIONS[key]
+        handler.write_json(
+            {"status": "rejected", "message": "could not verify or reserve algorithm order key"},
+            503,
+        )
+        return
+    if blocked:
+        handler.write_json(receipt, 409)
+        return
+    if before_send is not None:
+        try:
+            before_send()
+        except ValueError as exc:
+            handler.write_json({"status": "rejected", "message": str(exc)}, 400)
+            return
+    try:
+        if globals()[sdk](*args) is not None:
+            raise ValueError("undocumented algorithm SDK response")
+        rows = _tagged_tasks(account, key)
+        if len(rows) == 1:
+            row = rows[0]
+            task_id = str(row.m_nTaskId)
+            if (
+                matches(row)
+                and re.fullmatch(r"[0-9]{1,20}", task_id)
+                and 0 < int(task_id) <= 2**64 - 1
+                and type(row.m_eStatus) is int
+                and 0 <= row.m_eStatus <= 12
+            ):
+                receipt.update(
+                    status="task_observed", task_id=task_id, task_status_code=row.m_eStatus
+                )
+                handler.write_json(receipt, 202)
+                return
+    except Exception:
+        logger.warning("algorithm submit or task read-back failed; outcome unknown")
+    handler.write_json(receipt, 502)
+
+
+def _same_task(row, account, stock, side, kind, price_type, price, volume):
+    return (
+        row.m_strAccountID == account
+        and row.m_stockCode == stock
+        and row.m_eOperationType == (18 if side == "buy" else 19)
+        and row.m_eOrderType == kind
+        and row.m_ePriceType == price_type
+        and (price is None or row.m_dFixPrice == price)
+        and row.m_nNum == volume
+    )
+
+
+def _split_start(app, stock, duration):
+    now = _calendar_now(app, stock)
+    end = now + dt.timedelta(seconds=duration)
+    if (
+        end.date() != now.date()
+        or not any(
+            opened <= now.time() < end.time() < closed
+            for opened, closed in (
+                (dt.time(9, 30), dt.time(11, 30)),
+                (dt.time(13), dt.time(14, 57)),
+            )
+        )
+    ):
+        raise ValueError("split order must end inside the same continuous auction session")
+    return now
+
+
+class SplitOrderHandler(BaseHandler):
+    """Only the fixed rule/random profiles. Never pass arbitrary SDK settings through."""
+
+    def post(self):
+        account = self._account()
+        if (
+            not _split_order_enabled(self.application)
+            or self.request.headers.get("X-Bridge-Account") != account
+        ):
+            self.write_json({"status": "rejected", "message": "split order not enabled"}, 403)
+            return
+        try:
+            body = _parse_json_body(self)
+            mode = body.get("mode")
+            fields = {
+                "mode",
+                "stock",
+                "price",
+                "volume",
+                "user_order_id",
+                "dry_run",
+                "side",
+                "interval_seconds",
+                "price_band_pct",
+                "max_orders",
+                "duration_seconds",
+            }
+            if mode == "rule":
+                fields.update(("premium_pct", "base_volume_pct"))
+            elif mode == "random":
+                fields.update(("min_child_shares", "max_child_shares"))
+            else:
+                raise ValueError("expected rule or random mode")
+            if set(body) != fields or body["dry_run"] is not False:
+                raise ValueError("expected explicit split order terms with dry_run=false")
+            stock, price, volume, _, key = _order_intent(body)
+            side = body["side"]
+            if side not in ("buy", "sell") or volume > 2_147_483_647:
+                raise ValueError("expected buy/sell and a 32-bit share count")
+
+            def integer(field, lo, hi):
+                value = body[field]
+                if type(value) is not int or not lo <= value <= hi:
+                    raise ValueError("%s must be an integer from %d to %d" % (field, lo, hi))
+                return value
+
+            def ratio(field, positive=False):
+                value = body[field]
+                if (
+                    type(value) not in (int, float)
+                    or not 0 <= value <= 100
+                    or (positive and value == 0)
+                ):
+                    raise ValueError("invalid percentage: " + field)
+                return value / 100
+
+            duration = integer("duration_seconds", 1, 86_400)
+            opened = _split_start(self.application, stock, duration)
+            start = int(opened.timestamp())
+
+            upper = _order_guard(self, stock, price, volume, 11)
+            if upper * volume > _SDK_CONFIG["max_order_amount"]:
+                raise ValueError("maximum split order notional exceeds max_order_amount")
+            kind, price_type = (1, 14) if mode == "rule" else (2, 11)
+            params = {
+                "OrderType": kind,
+                "PriceType": price_type,
+                "PlaceOrderInterval": integer(
+                    "interval_seconds", 1 if mode == "rule" else 10, 86_400
+                ),
+                "SinglePriceRange": 0,
+                "PriceRangeType": 0,
+                "PriceRangeRate": ratio("price_band_pct"),
+                "UseTrigger": 0,
+                "ValidTimeType": 0,
+                "ValidTimeElapse": duration,
+                "MaxOrderCount": integer("max_orders", 1, 9_999),
+            }
+            if mode == "rule":
+                params.update(
+                    SuperPriceType=0,
+                    SuperPriceRate=ratio("premium_pct"),
+                    VolumeType=10,
+                    VolumeRate=ratio("base_volume_pct", positive=True),
+                )
+            else:
+                minimum = integer("min_child_shares", 1, 1_000_000)
+                maximum = integer("max_child_shares", minimum, 1_000_000)
+                if minimum > volume:
+                    raise ValueError("min_child_shares exceeds total volume")
+                params.update(
+                    SingleNumMin=minimum, SingleNumMax=maximum, SuperPriceType=0, SuperPriceRate=0.0
+                )
+        except (ValueError, TypeError, UnicodeError, OverflowError) as exc:
+            self.write_json({"status": "rejected", "message": str(exc)}, 400)
+            return
+
+        fixed = price if price_type == 11 else None
+        args = (
+            23 if side == "buy" else 24,
+            1101,
+            account,
+            stock,
+            price_type,
+            fixed or 0.0,
+            volume,
+            "qmt",
+            2,
+            key,
+            params,
+            self._ctx(),
+        )
+
+        def before_send():
+            nonlocal start
+            current = _split_start(self.application, stock, duration)
+            if current.date() != opened.date():
+                raise ValueError("split order trading date changed before submission")
+            start = int(current.timestamp())
+
+        _submit_task(
+            self,
+            account,
+            key,
+            "algo_passorder",
+            args,
+            lambda row: (
+                _same_task(row, account, stock, side, kind, price_type, fixed, volume)
+                and start <= row.m_startTime < row.m_endTime <= start + duration
+            ),
+            before_send=before_send,
+        )
+
+
+class SmartOrderHandler(BaseHandler):
+    """Submit one single-stock VWAP/TWAP limit plan, never a fallback ordinary order."""
+
+    def post(self):
+        account = self._account()
+        if (
+            not _smart_order_enabled(self.application)
+            or self.request.headers.get("X-Bridge-Account") != account
+        ):
+            self.write_json({"status": "rejected", "message": "smart order not enabled"}, 403)
+            return
+        try:
+            body = _parse_json_body(self)
+            if (
+                set(body)
+                != {
+                    "stock",
+                    "price",
+                    "volume",
+                    "prType",
+                    "user_order_id",
+                    "dry_run",
+                    "side",
+                    "algorithm",
+                    "start_time",
+                    "end_time",
+                    "participation_pct",
+                    "min_order_amount",
+                }
+                or body["dry_run"] is not False
+            ):
+                raise ValueError("expected explicit smart order terms with dry_run=false")
+            stock, price, volume, pr_type, key = _order_intent(body)
+            if pr_type != 11 or volume > 2_147_483_647:
+                raise ValueError("smart orders require a fixed limit and a 32-bit share count")
+            side, algorithm = body["side"], body["algorithm"]
+            if side not in ("buy", "sell") or algorithm not in ("VWAP", "TWAP"):
+                raise ValueError("expected a buy/sell VWAP or TWAP order")
+            times = (self.application, stock, body["start_time"], body["end_time"])
+            start, end = _smart_times(*times)
+            rate, minimum = body["participation_pct"], body["min_order_amount"]
+            if type(rate) not in (int, float) or not 0 <= rate <= 100:
+                raise ValueError("participation_pct must be between 0 and 100")
+            if type(minimum) is not int or not 0 <= minimum <= 100000:
+                raise ValueError("min_order_amount must be an integer from 0 to 100000")
+            upper = _order_guard(self, stock, price, volume, pr_type)
+            if side == "sell" and upper * volume > _SDK_CONFIG["max_order_amount"]:
+                raise ValueError("sell notional at the upper price limit exceeds max_order_amount")
+        except Exception as exc:
+            self.write_json({"status": "rejected", "message": str(exc)}, 400)
+            return
+        try:
+            metadata = globals()["get_smart_algo_param"]([algorithm])[algorithm]
+            fields = {field["key"]: field for field in metadata}
+            if (
+                len(fields) != len(metadata)
+                or "m_strCmdRemark" not in fields
+                or "1" not in fields["m_nStopTradeForOwnHiLow"]["enumValue"].split(",")
+            ):
+                raise ValueError("unsupported smart algorithm fields")
+            for field, unit, value in (
+                ("m_dLimitOverRate", "%", rate),
+                ("m_dMinAmountPerOrder", "", minimum),
+            ):
+                spec = fields[field]
+                lower, upper = map(float, spec["valueRange"].split("-", 1))
+                if spec["unit"] != unit or not lower <= value <= upper:
+                    raise ValueError("unsupported smart algorithm value")
+        except Exception:
+            self.write_json(
+                {"status": "rejected", "message": "algorithm fields unavailable or out of range"},
+                400,
+            )
+            return
+
+        args = (
+            23 if side == "buy" else 24,
+            1101,
+            account,
+            stock,
+            11,
+            price,
+            volume,
+            "qmt",
+            2,
+            key,
+            algorithm,
+            body["start_time"],
+            body["end_time"],
+            {
+                "m_dLimitOverRate": rate / 100,
+                "m_dMinAmountPerOrder": minimum,
+                "m_nStopTradeForOwnHiLow": 1,
+                "m_strCmdRemark": key,
+            },
+            self._ctx(),
+        )
+
+        def before_send():
+            if _smart_times(*times) != (start, end):
+                raise ValueError("smart order trading date changed before submission")
+
+        _submit_task(
+            self,
+            account,
+            key,
+            "smart_algo_passorder",
+            args,
+            lambda row: (
+                _same_task(
+                    row, account, stock, side, 11 if algorithm == "VWAP" else 12, 11, price, volume
+                )
+                and row.m_startTime == start
+                and row.m_endTime == end
+            ),
+            before_send=before_send,
+        )
+
+
 class BuyHandler(BaseHandler, _PlaceOrderMixin):
     """POST /api/order/buy."""
 
     DIRECTION_CODE = 23
+    allows_dry_run = True
 
     def post(self):
         self._do_order()
+
+    def put(self):
+        self._do_order(preview=True)
 
 
 class SellHandler(BaseHandler, _PlaceOrderMixin):
     """POST /api/order/sell."""
 
     DIRECTION_CODE = 24
+    allows_dry_run = True
 
     def post(self):
         self._do_order()
 
+    def put(self):
+        self._do_order(preview=True)
+
 
 class CancelAllHandler(BaseHandler):
-    """POST /api/order/cancel_all -> cancel every order whose status is in
-    ACTIVE_ORDER_STATUS. Returns the list of order_sys_ids we attempted
-    to cancel (whether the broker accepted them or not is async)."""
+    """POST /api/order/cancel_all; list only IDs whose cancel signal was sent."""
 
     def post(self):
         account_type = _account_type(self.get_argument("account", "stock"))
@@ -964,8 +1428,9 @@ class CancelAllHandler(BaseHandler):
                 continue
             try:
                 if globals()["can_cancel_order"](sys_id, self._account(), account_type):
-                    globals()["cancel"](sys_id, self._account(), account_type, self._ctx())
-                    canceled.append(sys_id)
+                    sent = globals()["cancel"](sys_id, self._account(), account_type, self._ctx())
+                    if sent is True:
+                        canceled.append(sys_id)
             except Exception as exc:
                 logger.error("cancel(%s) failed: %s", sys_id, exc)
         self.write_json({"status": "success", "canceled_orders": canceled})
@@ -1018,8 +1483,9 @@ class CancelOrderHandler(BaseHandler):
                 continue
             try:
                 if globals()["can_cancel_order"](sys_id, self._account(), account_type):
-                    globals()["cancel"](sys_id, self._account(), account_type, self._ctx())
-                    canceled_sys_ids.append(sys_id)
+                    sent = globals()["cancel"](sys_id, self._account(), account_type, self._ctx())
+                    if sent is True:
+                        canceled_sys_ids.append(sys_id)
             except Exception as exc:
                 logger.error("cancel(%s) failed: %s", sys_id, exc)
 
@@ -1049,12 +1515,19 @@ class CancelByIdHandler(BaseHandler):
 
         account_type = _account_type(body.get("account", self.get_argument("account", "stock")))
         try:
-            globals()["cancel"](order_sys_id, self._account(), account_type, self._ctx())
-            self.write_json({"status": "success", "order_sys_id": order_sys_id})
+            sent = globals()["cancel"](order_sys_id, self._account(), account_type, self._ctx())
         except Exception as exc:
             logger.error("cancel_by_id(%s) failed: %s", order_sys_id, exc)
             self.set_status(500)
             self.write_json({"error": str(exc), "order_sys_id": order_sys_id})
+            return
+        if sent is not True:
+            self.write_json(
+                {"status": "cancel_not_confirmed", "order_sys_id": order_sys_id},
+                status=502,
+            )
+            return
+        self.write_json({"status": "cancel_requested", "order_sys_id": order_sys_id})
 
 
 # ---------------------------------------------------------------------------
@@ -1592,6 +2065,45 @@ def _load_sdk_assets():
     return modules["daqmt_api"], modules["daqmt_codec"], modules["daqmt_stream"], catalog
 
 
+def _load_order_calendar(config):
+    """Accept only the exact published asset bytes pinned by the local installer."""
+    import hashlib
+    from pathlib import Path
+
+    name = "exchange_calendar.json"
+    pin = config.get("assets", {}).get(name)
+    if not pin:
+        return None
+    try:
+        path = Path(config["resource_dir"]) / name
+        if path.is_symlink():
+            return None
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != pin:
+            return None
+        data = json.loads(raw)
+        markets, closed = data["markets"], data["closed_weekdays"]
+        if (
+            not isinstance(markets, list)
+            or not markets
+            or any(not isinstance(market, str) or not market for market in markets)
+            or not isinstance(closed, dict)
+            or not closed
+        ):
+            return None
+        for year, days in closed.items():
+            if not re.fullmatch(r"[0-9]{4}", year) or not isinstance(days, list) or not days:
+                return None
+            if any(not re.fullmatch(r"[0-9]{4}", day) for day in days):
+                return None
+            for day in days:
+                dt.date(int(year), int(day[:2]), int(day[2:]))
+            closed[year] = frozenset(days)
+        return frozenset(markets), closed
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+
+
 def make_app():
     if not _BRIDGE_SECRET:
         raise RuntimeError("DAQMT_BRIDGE_SECRET is required")
@@ -1612,6 +2124,8 @@ def make_app():
             (r"/api/order/status", OrderStatusHandler),
             (r"/api/order/buy", BuyHandler),
             (r"/api/order/sell", SellHandler),
+            (r"/api/order/smart", SmartOrderHandler),
+            (r"/api/order/split", SplitOrderHandler),
             (r"/api/order/cancel_all", CancelAllHandler),
             (r"/api/order/cancel_order", CancelOrderHandler),
             (r"/api/order/cancel_by_id", CancelByIdHandler),
@@ -1622,6 +2136,7 @@ def make_app():
     )
     app.trading_enabled = _TRADING_ENABLED
     app.dry_run = _SDK_CONFIG.get("dry_run", False)
+    app.order_calendar = _load_order_calendar(_SDK_CONFIG)
     app.stopping = False
     app.market_streams = set()
     app.market_tasks = set()

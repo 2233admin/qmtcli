@@ -35,6 +35,7 @@ PINNED_ASSETS = (
     "daqmt_codec.py",
     "daqmt_stream.py",
     "catalog.json",
+    "exchange_calendar.json",
 )
 
 # Order-safety keys an older connection file predates. The bridge defaults an absent one

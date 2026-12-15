@@ -1,18 +1,23 @@
 """Published exchange calendars for bounded queries that must work without QMT."""
 
+import json
 from datetime import date
+from functools import cache
+from importlib.resources import files
+from pathlib import Path
 
 from qmtcli.gateway import QMTGateway
 
-# Both exchanges published the same 2026 closures. Only weekdays are listed here.
-# SH: https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml
-# SZ: https://www.szse.cn/disclosure/notice/general/t20251222_618087.html
-_CLOSED = {
-    2026: frozenset(
-        "0101 0102 0216 0217 0218 0219 0220 0223 0406 0501 0504 0505 "
-        "0619 0925 1001 1002 1005 1006 1007".split()
-    ),
-}
+
+@cache
+def _published_calendar() -> tuple[frozenset[str], dict[int, frozenset[str]]]:
+    path = files("qmtcli") / "exchange_calendar.json"
+    if not path.is_file():
+        path = Path(__file__).resolve().parents[2] / "bridge" / "exchange_calendar.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return frozenset(data["markets"]), {
+        int(year): frozenset(days) for year, days in data["closed_weekdays"].items()
+    }
 
 
 def _bound(value: str, name: str) -> date | None:
@@ -35,16 +40,17 @@ def trading_days(
     if first is not None and last is not None:
         if first > last:
             raise ValueError("calendar start must not be after end")
-        if market in ("SH", "SZ"):
+        markets, closed_weekdays = _published_calendar()
+        if market in markets:
             first_day, last_day = first.toordinal(), last.toordinal()
             weekday = first.weekday()
             if weekday >= 5 and last_day - first_day <= 6 - weekday:
                 return []
-            if all(year in _CLOSED for year in range(first.year, last.year + 1)):
+            if all(year in closed_weekdays for year in range(first.year, last.year + 1)):
                 days = []
                 for ordinal in range(first_day, last_day + 1):
                     day = date.fromordinal(ordinal)
-                    if day.weekday() < 5 and day.strftime("%m%d") not in _CLOSED[day.year]:
+                    if day.weekday() < 5 and day.strftime("%m%d") not in closed_weekdays[day.year]:
                         days.append(day.strftime("%Y%m%d"))
                 return days
     if xtdc:

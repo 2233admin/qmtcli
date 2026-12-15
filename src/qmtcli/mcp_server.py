@@ -115,7 +115,9 @@ def build_tool_specs() -> list[dict[str, Any]]:
 
 def _tool_command_map() -> dict[str, str]:
     """tool name -> the command string _handle_rpc_request should dispatch on."""
-    return {_tool_name(command["name"]): _dispatch_command(command) for command in _included_commands()}
+    return {
+        _tool_name(command["name"]): _dispatch_command(command) for command in _included_commands()
+    }
 
 
 # --- dispatch ------------------------------------------------------------------------------------
@@ -123,13 +125,17 @@ def _tool_command_map() -> dict[str, str]:
 
 async def list_tools() -> list[types.Tool]:
     return [
-        types.Tool(name=spec["name"], description=spec["description"], inputSchema=spec["inputSchema"])
+        types.Tool(
+            name=spec["name"], description=spec["description"], inputSchema=spec["inputSchema"]
+        )
         for spec in build_tool_specs()
     ]
 
 
 async def call_tool(
-    name: str, arguments: dict[str, Any], xtdc: tuple[str, int] | None = None,
+    name: str,
+    arguments: dict[str, Any],
+    xtdc: tuple[str, int] | None = None,
 ) -> list[types.TextContent]:
     """Dispatch one MCP tool call through _handle_rpc_request, the shared rpc/server dispatch.
 
@@ -168,6 +174,7 @@ def build_server(xtdc: tuple[str, int] | None = None) -> Server:
     """Build the low-level mcp.server.Server, wired to AGENT_CAPABILITIES/_handle_rpc_request."""
     server = Server(name="qmtcli", version=_qmtcli_version())
     server.list_tools()(list_tools)
+
     async def dispatch(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
         return await call_tool(name, arguments, xtdc)
 

@@ -146,13 +146,23 @@ def test_mcp_quote_output_normalizes_native_missing_price(monkeypatch):
 def test_mcp_native_quote_backend_uses_public_dispatch(monkeypatch):
     from qmtcli import native_quote
 
-    monkeypatch.setattr(native_quote, "query_native_full_tick",
-                        lambda *args: {"600000.SH": {"time": 123, "lastPrice": 9.5}})
-    result = anyio.run(call_tool, "qmt_full_tick", {
-        "symbols": ["600000.SH"], "backend": "native", "path": "QMT",
-    })
+    monkeypatch.setattr(
+        native_quote,
+        "query_native_full_tick",
+        lambda *args: {"600000.SH": {"time": 123, "lastPrice": 9.5}},
+    )
+    result = anyio.run(
+        call_tool,
+        "qmt_full_tick",
+        {
+            "symbols": ["600000.SH"],
+            "backend": "native",
+            "path": "QMT",
+        },
+    )
     assert json.loads(result[0].text) == {
-        "ok": True, "data": {"600000.SH": {"time": 123, "lastPrice": 9.5}},
+        "ok": True,
+        "data": {"600000.SH": {"time": 123, "lastPrice": 9.5}},
     }
 
 
@@ -204,7 +214,10 @@ def test_cli_main_mcp_without_mcp_extra_reports_clean_error(monkeypatch, capsys)
     assert main(["mcp"]) == 1
 
     payload = json.loads(capsys.readouterr().out)
-    assert payload == {"ok": False, "error": "mcp extra is not installed; pip install 'qmtcli[mcp]'"}
+    assert payload == {
+        "ok": False,
+        "error": "mcp extra is not installed; pip install 'qmtcli[mcp]'",
+    }
 
 
 def test_end_to_end_stdio_session_lists_and_calls_fields_tool():

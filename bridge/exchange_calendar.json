@@ -1,0 +1,13 @@
+{
+  "sources": {
+    "SH": "https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml",
+    "SZ": "https://www.szse.cn/disclosure/notice/general/t20251222_618087.html"
+  },
+  "markets": ["SH", "SZ"],
+  "closed_weekdays": {
+    "2026": [
+      "0101", "0102", "0216", "0217", "0218", "0219", "0220", "0223", "0406", "0501",
+      "0504", "0505", "0619", "0925", "1001", "1002", "1005", "1006", "1007"
+    ]
+  }
+}

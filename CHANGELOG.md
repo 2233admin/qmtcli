@@ -7,6 +7,70 @@ begin.
 
 ## Unreleased
 
+- Rust `qmtcli-rs rpc` and `server` support Big QMT `buy` and `sell` limit
+  orders through the existing strategy bridge. Previews use a separate HTTP
+  method that cannot submit an order; live requests are never automatically retried.
+
+- Rust can query Big QMT orders and fills and cancel by system order ID
+  through the existing bridge. Cancel preview only checks eligibility and
+  sends no cancellation request.
+
+- Rust `qmtcli-rs account asset|positions|orders|trades` queries the bound Big QMT
+  account through the existing bridge. Orders can be filtered with `--cancelable-only`.
+  The CLI wraps order and fill rows in named keys; RPC and JSONL keep bare arrays.
+  None of these reads can submit or cancel orders.
+
+- Rust `qmtcli-rs account buy-preview`, `sell-preview` and `cancel-preview`
+  reuse the same connection config and cannot submit or cancel orders.
+
+- Rust `smart-order-preview` checks a Big QMT single-stock VWAP or TWAP limit
+  plan using read-only algorithm metadata and forced order preview. It cannot
+  create an algorithm task.
+
+- Rust `smart-order` wires single-stock limit VWAP and TWAP to the Big QMT
+  strategy bridge. Submission is off by default, reserves keys across bridge
+  restarts, and distinguishes a matching task from broker acceptance.
+
+- Rust `algo-order-preview` builds the rule-based order settings shown on
+  Big QMT's 算法 tab and checks the supplied reference limit order through
+  the existing forced-preview route. It neither creates a task nor simulates child orders.
+
+- Rust `random-order-preview` checks a fixed-price Big QMT random-volume plan
+  and returns the child-order size bounds, timing, count and price-band parameters
+  without creating an algorithm task.
+
+- Rust `algo-order` and `random-order` submit through the default-off Big QMT
+  split-order endpoint with explicit time, count and notional limits. They
+  share durable request keys and task read-back with smart submissions.
+
+- Rust `algo-tasks` reads existing task IDs and statuses from the bound
+  Big QMT stock account. It does not create or control tasks.
+
+- Rust can list, create and edit Big QMT personal watchlists and read or save
+  named stock baskets. Configuration writes require explicit apply and read-back.
+  Basket preview validates each supplied limit leg without saving or submitting.
+
+- Rust `qmtcli-rs rebalance` reads a file snapshot or the bound Big QMT account,
+  saves a preview constrained by available cash and sellable shares, and compares
+  the next snapshot with the previous plan. It cannot submit or cancel orders.
+  The optional `qmt-tick` mark source uses recent Big QMT last-trade prices
+  and records exchange quote timestamps; stale or missing ticks stop the preview.
+
+- Rust `rebalance-watch` recalculates previews from Big QMT quote updates and
+  refreshes cash, NAV and positions every five seconds, even without new ticks.
+  It publishes JSON lines with an expiry bounded by both sources and does not
+  modify daily reports or orders.
+  Transient disconnects retry on a capped backoff and resume only with fresh
+  account data and target quotes; authentication and protocol failures stop.
+
+- Big QMT rebalance previews now reconcile orders and deals before planning.
+  They show outstanding shares separately from holdings, exclude them from the
+  next adjustment, and suppress legs when fills or sell freezes do not reconcile.
+
+- The QMT bridge returns HTTP 503 for unavailable account data or native
+  connection/time-out errors on account reads, allowing `rebalance-watch`
+  to pause and resume without a restart. A normal empty position list remains valid.
+
 - The separate `qmtcli-rs` Python wheel exposes `BigQmt` for read-only instrument
   details, daily bars, and cached ticks. It does not expose account or trading operations.
 
@@ -14,10 +78,21 @@ begin.
   published 2026 exchange calendar without starting QMT. Weekend-only ranges
   also work offline. Other ranges still use the SDK and report its errors.
 
+- The Big QMT bridge uses the same published calendar for VWAP, TWAP,
+  rule-based and random-volume submissions. It rejects holidays and uncovered
+  exchanges or dates before SDK dispatch. Rust rejects older algorithm bridges;
+  ordinary orders, cancellations and previews keep their existing behavior.
+
 - Per-market lot rule in the bridge guard: 100-share multiples on the main board and ChiNext,
   at least 200 shares in one-share steps on the STAR market, and at least 100 shares in one-share
   steps on the Beijing Stock Exchange. A missing contract detail now refuses the order instead of
   degrading to the amount cap.
+
+- The Big QMT bridge confirms submissions by a unique match on the submission key
+  and order terms. Rejected validation no longer reserves the key, and live
+  submissions require `passorder_form=full`. Bridge-wide dry-run blocks cancellation
+  and generic SDK trading calls. Cancellation acknowledgements report signals sent,
+  not final order status.
 
 - `qmtcli doctor --accept` runs the read-only acceptance probes against the strategy bridge: the
   health build digest, asset, orders, and four dry-run orders (price band, lot size and amount cap
