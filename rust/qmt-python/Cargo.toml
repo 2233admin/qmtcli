@@ -9,6 +9,6 @@ name = "qmtcli_rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "=0.28.3", features = ["abi3-py311"] }
+pyo3 = { version = "=0.29.0", features = ["abi3-py311"] }
 qmt-quote.workspace = true
 serde_json.workspace = true
